@@ -1,0 +1,16 @@
+name: Bug Report
+description: Report a bug in HTTP/2 framing, HPACK, WebSocket, or curl interop
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproducer
+    validations:
+      required: true

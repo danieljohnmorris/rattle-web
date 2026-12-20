@@ -1,0 +1,22 @@
+{
+  "name": "rattle_web",
+  "version": "0.1.0",
+  "description": "Pure-Rattle, zero-C, AnTT-verified async HTTP/1.1 + HTTPS/2 + WebSocket web framework uniting rattle-async, rattle-tls, rattle-h2, and rattle-cli.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/danieljohnmorris/rattle-web",
+  "keywords": ["web", "http", "http2", "websocket", "router", "async", "antt", "verified"],
+  "root": "crates/web/src/lib.rt",
+  "targets": [],
+  "proof": {
+    "proved": true,
+    "unprovedModules": [],
+    "axioms": []
+  },
+  "dependencies": {
+    "rattle_async_core": "^0.5.0",
+    "rattle_cli": "^0.1.0",
+    "rattle_tls": "^0.2.0",
+    "rattle_h2": "^0.2.0",
+    "rattle_web_core": "^0.1.0"
+  }
+}

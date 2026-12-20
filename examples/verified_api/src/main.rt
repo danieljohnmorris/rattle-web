@@ -1,0 +1,86 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Flagship `rattle-web` server uniting `rattle-async`, `rattle-tls v0.2.0`, `rattle-h2 v0.2.0`,
+//! and `rattle-cli`: serves HTTP/1.1, HTTPS/2 (ALPN `h2`), and RFC 6455 WebSocket on one binary.
+
+use rattle_async::net::SocketAddrV4;
+use rattle_async::Runtime;
+use rattle_tls::{ServerConfig, TlsAcceptor};
+use rattle_web::{Request, Response, Router, ServerCliConfig, serve_http1_conn, serve_tls_conn};
+
+fn handle_health(req: &Request) -> Response {
+    Response::json_kv("protocol", req.protocol.as_str())
+}
+
+fn handle_users_me(_req: &Request) -> Response {
+    Response::ok_json("{\"user\":\"static-me\",\"precedence\":\"static\"}")
+}
+
+#[partial]
+fn handle_user_by_id(req: &Request) -> Response {
+    let id = req.param("id").unwrap_or("unknown");
+    Response::json_kv("user_id", id)
+}
+
+#[partial]
+fn handle_echo(req: &Request) -> Response {
+    let body = req.body_str().unwrap_or("");
+    Response::json_kv("echo", body)
+}
+
+#[partial]
+fn build_router(max_body: u64, rate_limit: u32) -> Router {
+    let r = Router::new()
+        .with_max_body_bytes(max_body)
+        .with_rate_limit(rate_limit, 0)
+        .with_cors("*");
+    let Ok(r) = r.get("/health", handle_health) else { return Router::new(); };
+    // Register `:id` BEFORE static `/users/me` to prove static-first precedence regardless of registration order!
+    let Ok(r) = r.get("/users/:id", handle_user_by_id) else { return Router::new(); };
+    let Ok(r) = r.get("/users/me", handle_users_me) else { return Router::new(); };
+    let Ok(r) = r.post("/echo", handle_echo) else { return Router::new(); };
+    r
+}
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cli_args = if raw_args.len() > 1 { raw_args[1..].to_vec() } else { Vec::new() };
+    let cfg = match ServerCliConfig::parse_args("verified_api", "0.1.0", cli_args.as_slice()) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("rattle-web CLI error");
+            let _ = e;
+            return 2;
+        }
+    };
+
+    let Ok(rt) = Runtime::new_current_thread() else { return 1; };
+    rt.block_on_with(|h| async move {
+        let Ok(listener) = h.tcp_bind(SocketAddrV4::localhost(cfg.port)) else {
+            println!("FAIL: bind 127.0.0.1:{}", cfg.port);
+            return 1;
+        };
+        let mut router = build_router(cfg.max_body_bytes, cfg.rate_limit);
+        let acceptor = if cfg.tls {
+            let scfg = ServerConfig::self_signed_os_random([0x88u8; 32], "localhost");
+            Some(TlsAcceptor::new(scfg.with_alpn_h2()))
+        } else {
+            None
+        };
+        println!("READY port={} tls={} max_body={} rate_limit={}", cfg.port, cfg.tls, cfg.max_body_bytes, cfg.rate_limit);
+
+        let mut conns: u32 = 0;
+        while conns < 16 {
+            let Ok((tcp, _)) = listener.accept().await else { break; };
+            if let Some(ref acc) = acceptor {
+                let _ = serve_tls_conn(tcp, acc, &mut router, 32).await;
+            } else {
+                let _ = serve_http1_conn(tcp, &mut router, 32).await;
+            }
+            conns = conns.saturating_add(1);
+        }
+        0
+    })
+}

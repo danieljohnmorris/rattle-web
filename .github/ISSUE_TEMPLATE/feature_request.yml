@@ -1,0 +1,10 @@
+name: Feature Request
+description: Propose a new HTTP/2 or WebSocket capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+    validations:
+      required: true

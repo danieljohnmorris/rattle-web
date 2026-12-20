@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#E6E1D6" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="640" fill="#FAF9F5"/>
+  <rect width="1280" height="640" fill="url(#grid)" opacity="0.5"/>
+  <rect x="0" y="0" width="1280" height="10" fill="#B84A27"/>
+
+  <rect x="72" y="64" width="332" height="34" rx="17" fill="#15181C"/>
+  <text x="238" y="86" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600" fill="#FAF9F5" letter-spacing="0.06em">RATTLE VERIFIED STACK · v0.1.0</text>
+
+  <text x="72" y="196" font-family="Georgia, 'Times New Roman', serif" font-size="92" font-weight="700" fill="#15181C" letter-spacing="-0.025em">rattle-web</text>
+  <text x="72" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="21" fill="#4B525C">AnTT-verified HTTP/1.1 + HTTPS/2 + WebSocket framework</text>
+  <text x="72" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="19.5" fill="#68707A">Uniting rattle-async, rattle-tls, rattle-h2 &amp; rattle-cli with zero C.</text>
+
+  <rect x="72" y="346" width="240" height="48" rx="8" fill="#1B6B4A"/>
+  <text x="192" y="376" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600" fill="#FAF9F5">0 axioms · 0 holes</text>
+
+  <rect x="330" y="346" width="292" height="48" rx="8" fill="#FAF9F5" stroke="#15181C" stroke-width="1.6"/>
+  <text x="476" y="376" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600" fill="#15181C">CRLF &amp; Route Proved</text>
+
+  <rect x="72" y="424" width="550" height="148" rx="12" fill="#15181C"/>
+  <text x="102" y="462" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#F2A679">PURE RATTLE · ZERO C · ZERO UNSAFE</text>
+  <text x="102" y="498" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" fill="#90D4B4">$ maraca add rattle_web</text>
+  <text x="102" y="530" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#D4D9DF">HTTP/1.1 · HTTPS/2 ALPN h2 · RFC 6455 WS · CLI</text>
+  <text x="102" y="554" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" fill="#8C96A3">danieljohnmorris.github.io/rattle-web</text>
+
+  <rect x="676" y="114" width="532" height="458" rx="14" fill="#FFFFFF" stroke="#DCD5C7" stroke-width="1.5"/>
+  <rect x="676" y="114" width="532" height="54" rx="14" fill="#15181C"/>
+  <rect x="676" y="148" width="532" height="20" fill="#15181C"/>
+  <text x="706" y="148" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="600" fill="#FAF9F5" letter-spacing="0.06em">ANTT WEB SAFETY &amp; INTEROP LEDGER</text>
+
+  <text x="706" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1B6B4A">HEADER SPLITTING IMPOSSIBILITY</text>
+  <text x="706" y="236" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" fill="#15181C">Proved zero \r, \n, or \0 bytes in outgoing HTTP headers</text>
+  <line x1="706" y1="256" x2="1178" y2="256" stroke="#EAE5DA"/>
+
+  <text x="706" y="290" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1B6B4A">DETERMINISTIC ROUTING</text>
+  <text x="706" y="316" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" fill="#15181C">Duplicate routes rejected · static outranks :param</text>
+  <line x1="706" y1="336" x2="1178" y2="336" stroke="#EAE5DA"/>
+
+  <text x="706" y="370" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#1B6B4A">BOUNDED BODY &amp; RATE LIMITING</text>
+  <text x="706" y="396" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" fill="#15181C">Proved HTTP 413 payload cap + HTTP 429 token bucket</text>
+  <line x1="706" y1="416" x2="1178" y2="416" stroke="#EAE5DA"/>
+
+  <text x="706" y="450" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#B84A27">LIVE CURL HTTPS/2 INTEROP</text>
+  <text x="706" y="476" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" fill="#15181C">5/5 curl --http2 --tlsv1.3 + 18/18 neg mutations</text>
+  <line x1="706" y1="496" x2="1178" y2="496" stroke="#EAE5DA"/>
+
+  <text x="706" y="534" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#4B525C">arm64-macos · aarch64-linux (0 LSE) · x86_64-linux</text>
+</svg>

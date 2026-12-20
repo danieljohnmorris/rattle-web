@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guide &amp; Interop — rattle-web v0.1.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar"><div class="stack-bar-inner"><span class="stack-brand">Rattle Verified Stack</span><nav class="stack-links"><a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a><a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a><a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a><a href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a><a href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a><a href="https://danieljohnmorris.github.io/rattle-web/" class="active">rattle-web</a><a href="https://danieljohnmorris.github.io/rattle-sqlite/">rattle-sqlite</a><a href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a></nav></div></div>
+  <header class="site-header"><div class="header-inner"><a class="logo" href="index.html"><span>rattle-web</span><span class="logo-ver">v0.1.0</span></a><nav class="nav-links"><a href="index.html">Overview</a><a href="guide.html" class="current">Guide &amp; Interop</a><a href="proofs.html">AnTT Proofs</a><a href="https://github.com/danieljohnmorris/rattle-web" class="nav-cta">GitHub</a></nav></div></header>
+  <main class="container" style="padding: 3rem 0 4rem;">
+    <h1>Guide, Live HTTPS/2 Interop &amp; Benchmarks</h1>
+    <p class="lead"><code>rattle-web</code> unites <code>rattle-async</code>, <code>rattle-tls v0.2.0</code>, <code>rattle-h2 v0.2.0</code>, and <code>rattle-cli</code> into a single zero-C web server binary.</p>
+    <h2>1. Live curl HTTPS/2 + HTTP/1.1 + 413 + 429</h2>
+    <pre>bash scripts/test_web_curl.sh</pre>
+    <p>Verifies <code>curl --http2 --tlsv1.3</code> ALPN <code>h2</code> negotiation, static-over-<code>:param</code> precedence (<code>/users/me</code> vs <code>/users/42</code>), proved <code>413 Payload Too Large</code>, proved <code>429 Too Many Requests</code>, and HTTP/1.1 <code>POST /echo</code>.</p>
+    <h2>2. Measured Loopback Benchmark (Apple Silicon arm64-macos)</h2>
+    <table class="data-table">
+      <thead><tr><th>Profile</th><th>1,000 Keep-Alive Requests</th><th>Throughput</th><th>Speedup</th></tr></thead>
+      <tbody>
+        <tr><td>Dev (unoptimized)</td><td>6,253 ms</td><td>159 req/s</td><td>1.0×</td></tr>
+        <tr><td><strong><code>-O3</code> release</strong></td><td><strong>95 ms</strong></td><td><strong>10,526 req/s</strong></td><td><strong>66.2×</strong></td></tr>
+      </tbody>
+    </table>
+  </main>
+  <footer class="site-footer"><div class="container"><span>rattle-web v0.1.0 · Apache-2.0</span><a href="index.html">Back to overview</a></div></footer>
+  <script src="app.js"></script>
+</body>
+</html>

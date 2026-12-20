@@ -1,0 +1,303 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Typed `Request`, `Response`, `MiddlewareConfig`, and `Router` (`axum`-familiar) wired directly to
+//! AnTT-proved `rattle_web_core` CRLF header safety, duplicate-route rejection, precedence, body limits,
+//! and token-bucket rate limiting.
+
+use rattle_web_core::{
+    STATUS_PAYLOAD_TOO_LARGE, STATUS_TOO_MANY_REQUESTS, body_limit_check, escape_json_str,
+    header_safe_bytes, match_route_pattern, query_param, rate_limit_step, route_register_step,
+    valid_status_code,
+};
+
+pub const MAX_ROUTES: u32 = 256;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum RouteError {
+    DuplicateRoute,
+    RouteTableFull,
+}
+
+#[derive(Clone, Drop)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub params: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub protocol: String,
+}
+
+impl Request {
+    #[partial]
+    pub fn param(&self, key: &str) -> Option<&str> {
+        let mut i: usize = 0;
+        while i < self.params.len() {
+            if self.params[i].0.as_str() == key { return Some(self.params[i].1.as_str()); }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    #[partial]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut i: usize = 0;
+        while i < self.headers.len() {
+            if self.headers[i].0.as_str() == name { return Some(self.headers[i].1.as_str()); }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    #[partial]
+    pub fn query_param(&self, key: &str) -> Option<String> {
+        query_param(self.query.as_str(), key)
+    }
+
+    pub fn body_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.body.as_slice()).ok()
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn status_text(status: u16, body: &str) -> Response {
+        let safe_status = if valid_status_code(status) == 1 { status } else { 500 };
+        Response {
+            status: safe_status,
+            headers: vec![(String::from("content-type"), String::from("text/plain; charset=utf-8"))],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn ok_text(body: &str) -> Response {
+        Response::status_text(200, body)
+    }
+
+    pub fn ok_json(json_body: &str) -> Response {
+        Response {
+            status: 200,
+            headers: vec![(String::from("content-type"), String::from("application/json"))],
+            body: json_body.as_bytes().to_vec(),
+        }
+    }
+
+    #[partial]
+    pub fn json_kv(key: &str, val: &str) -> Response {
+        let ek = escape_json_str(key);
+        let ev = escape_json_str(val);
+        let mut s = String::from("{\"");
+        s.push_str(ek.as_str());
+        s.push_str("\":\"");
+        s.push_str(ev.as_str());
+        s.push_str("\"}");
+        Response::ok_json(s.as_str())
+    }
+
+    /// Append a header ONLY if both name and value pass AnTT-proved `header_safe_bytes`
+    /// (zero `\r`, `\n`, `\0` — structurally prevents CRLF response splitting).
+    #[partial]
+    pub fn with_header(mut self, name: &str, value: &str) -> Result<Response, &'static str> {
+        if name.is_empty() || !header_safe_bytes(name.as_bytes()) || !header_safe_bytes(value.as_bytes()) {
+            return Err("CRLF or NUL byte rejected in HTTP header");
+        }
+        self.headers.push((String::from(name), String::from(value)));
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct MiddlewareConfig {
+    pub cors_origin: Option<String>,
+    pub max_body_bytes: u64,
+    pub rate_limit_capacity: u32,
+    pub rate_limit_refill: u32,
+    pub log_requests: bool,
+}
+
+impl MiddlewareConfig {
+    pub fn default_config() -> MiddlewareConfig {
+        MiddlewareConfig {
+            cors_origin: Some(String::from("*")),
+            max_body_bytes: 65_536,
+            rate_limit_capacity: 1_000,
+            rate_limit_refill: 0,
+            log_requests: false,
+        }
+    }
+}
+
+/// Token-bucket state governed directly by AnTT-proved `rate_limit_step`.
+#[derive(Clone, Copy, Drop)]
+pub struct RateLimiter {
+    tokens: u32,
+    capacity: u32,
+    refill: u32,
+}
+
+impl RateLimiter {
+    pub fn new(capacity: u32, refill: u32) -> RateLimiter {
+        let cap = if capacity > 1_000_000 { 1_000_000 } else { capacity };
+        let rf = if refill > cap { cap } else { refill };
+        RateLimiter { tokens: cap, capacity: cap, refill: rf }
+    }
+
+    pub fn allow(&mut self, cost: u32) -> bool {
+        let cap = if self.capacity > 1_000_000 { 1_000_000 } else { self.capacity };
+        let tok = if self.tokens > cap { cap } else { self.tokens };
+        let rf = if self.refill > cap { cap } else { self.refill };
+        let st = rate_limit_step(tok, rf, cap, cost);
+        self.tokens = st.next_tokens;
+        st.allowed == 1
+    }
+
+    pub fn remaining(&self) -> u32 { self.tokens }
+}
+
+pub type HandlerFn = fn(&Request) -> Response;
+
+#[derive(Clone, Drop)]
+struct RouteEntry {
+    method: String,
+    pattern: String,
+    handler: HandlerFn,
+}
+
+/// Deterministic `axum`-familiar router enforcing AnTT-proved duplicate rejection,
+/// static-before-`:param` precedence, body-size limits, and token-bucket rate limiting.
+#[derive(Clone, Drop)]
+pub struct Router {
+    routes: Vec<RouteEntry>,
+    pub middleware: MiddlewareConfig,
+    limiter: RateLimiter,
+    requests_handled: u64,
+}
+
+impl Router {
+    pub fn new() -> Router {
+        let mw = MiddlewareConfig::default_config();
+        let limiter = RateLimiter::new(mw.rate_limit_capacity, mw.rate_limit_refill);
+        Router { routes: Vec::new(), middleware: mw, limiter, requests_handled: 0 }
+    }
+
+    pub fn with_max_body_bytes(mut self, max_bytes: u64) -> Router {
+        self.middleware.max_body_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_rate_limit(mut self, capacity: u32, refill: u32) -> Router {
+        self.middleware.rate_limit_capacity = capacity;
+        self.middleware.rate_limit_refill = refill;
+        self.limiter = RateLimiter::new(capacity, refill);
+        self
+    }
+
+    pub fn with_cors(mut self, origin: &str) -> Router {
+        self.middleware.cors_origin = Some(String::from(origin));
+        self
+    }
+
+    pub fn requests_handled(&self) -> u64 { self.requests_handled }
+
+    #[partial]
+    pub fn route(mut self, method: &str, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        let mut dup: u8 = 0;
+        let mut i: usize = 0;
+        while i < self.routes.len() {
+            if self.routes[i].method.as_str() == method && self.routes[i].pattern.as_str() == pattern {
+                dup = 1;
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        let cur = if (self.routes.len() as u32) > MAX_ROUTES { MAX_ROUTES } else { self.routes.len() as u32 };
+        let st = route_register_step(cur, dup, MAX_ROUTES);
+        if st.ok == 0 {
+            return Err(if dup == 1 { RouteError::DuplicateRoute } else { RouteError::RouteTableFull });
+        }
+        self.routes.push(RouteEntry {
+            method: String::from(method),
+            pattern: String::from(pattern),
+            handler,
+        });
+        Ok(self)
+    }
+
+    #[partial]
+    pub fn get(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        self.route("GET", pattern, handler)
+    }
+
+    #[partial]
+    pub fn post(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        self.route("POST", pattern, handler)
+    }
+
+    #[partial]
+    pub fn put(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        self.route("PUT", pattern, handler)
+    }
+
+    #[partial]
+    pub fn delete(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        self.route("DELETE", pattern, handler)
+    }
+
+    /// Dispatch a request through proved body-limit, rate-limit, CORS, and static-first routing.
+    #[partial]
+    pub fn dispatch(&mut self, mut req: Request) -> Response {
+        self.requests_handled = self.requests_handled.saturating_add(1);
+
+        if body_limit_check(req.body.len() as u64, self.middleware.max_body_bytes) != 200 {
+            return self.apply_middleware_headers(Response::status_text(STATUS_PAYLOAD_TOO_LARGE, "Payload Too Large"));
+        }
+        if !self.limiter.allow(1) {
+            return self.apply_middleware_headers(Response::status_text(STATUS_TOO_MANY_REQUESTS, "Too Many Requests"));
+        }
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: u32 = 0;
+        let mut best_params: Vec<(String, String)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.routes.len() {
+            if self.routes[i].method == req.method {
+                if let Some((score, params)) = match_route_pattern(self.routes[i].pattern.as_str(), req.path.as_str()) {
+                    if best_idx.is_none() || score > best_score {
+                        best_idx = Some(i);
+                        best_score = score;
+                        best_params = params;
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+
+        let resp = if let Some(idx) = best_idx {
+            req.params = best_params;
+            let h = self.routes[idx].handler;
+            h(&req)
+        } else {
+            Response::status_text(404, "Not Found")
+        };
+        self.apply_middleware_headers(resp)
+    }
+
+    #[partial]
+    fn apply_middleware_headers(&self, mut resp: Response) -> Response {
+        if let Some(ref origin) = self.middleware.cors_origin {
+            if header_safe_bytes(origin.as_bytes()) {
+                resp.headers.push((String::from("access-control-allow-origin"), origin.clone()));
+            }
+        }
+        resp.headers.push((String::from("x-powered-by"), String::from("rattle-web/0.1.0")));
+        resp
+    }
+}

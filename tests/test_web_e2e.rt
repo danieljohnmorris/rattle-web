@@ -1,0 +1,160 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end `rattle-web` verification & loopback throughput benchmark:
+//!   1. CLI parser integration (`rattle-cli`)
+//!   2. Duplicate-route rejection + static-over-`:param` precedence + CRLF header rejection
+//!   3. Proved `413 Payload Too Large` body limit + `429 Too Many Requests` token bucket
+//!   4. Live loopback HTTP/1.1 + WebSocket echo + HTTPS/2 (ALPN `h2` over `rattle-tls v0.2.0`)
+//!   5. Loopback HTTP/1.1 keep-alive req/s throughput benchmark
+
+use rattle_async::io::{read, write_all};
+use rattle_async::net::SocketAddrV4;
+use rattle_async::reactor::monotonic_now_ms;
+use rattle_async::Runtime;
+use rattle_h2::{H2ClientConn, WebSocketStream, WsMessage};
+use rattle_tls::{ClientConfig, ServerConfig, TlsAcceptor, TlsConnector};
+use rattle_web::{
+    Request, Response, RouteError, Router, ServerCliConfig, serve_http1_conn, serve_tls_conn,
+};
+
+fn handle_health(req: &Request) -> Response { Response::json_kv("proto", req.protocol.as_str()) }
+fn handle_me(_req: &Request) -> Response { Response::ok_text("static-me") }
+#[partial] fn handle_user(req: &Request) -> Response { Response::json_kv("id", req.param("id").unwrap_or("")) }
+#[partial] fn handle_echo(req: &Request) -> Response { Response::ok_text(req.body_str().unwrap_or("")) }
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    // 1. rattle-cli integration check
+    let cli_argv = vec![
+        String::from("--port"), String::from("9443"),
+        String::from("--tls"),
+        String::from("--max-body"), String::from("1024"),
+        String::from("--rate-limit"), String::from("5"),
+    ];
+    let Ok(cfg) = ServerCliConfig::parse_args("api", "0.1.0", cli_argv.as_slice()) else {
+        println!("FAIL: ServerCliConfig::parse_args");
+        return 1;
+    };
+    if cfg.port != 9443 || !cfg.tls || cfg.max_body_bytes != 1024 || cfg.rate_limit != 5 {
+        println!("FAIL: CLI parsed values mismatch");
+        return 1;
+    }
+
+    // 2. Proved CRLF header rejection + duplicate route rejection + static-before-param + 413 + 429
+    if Response::ok_text("hi").with_header("x-evil", "ok\r\nSet-Cookie: pwn=1").is_ok() {
+        println!("FAIL: CRLF header injection was not rejected!");
+        return 1;
+    }
+    let r = Router::new().with_max_body_bytes(16).with_rate_limit(2, 0);
+    let Ok(r) = r.get("/users/:id", handle_user) else { return 1; };
+    if r.clone().get("/users/:id", handle_user).is_ok() {
+        println!("FAIL: duplicate route was not rejected!");
+        return 1;
+    }
+    let Ok(r) = r.get("/users/me", handle_me) else { return 1; };
+    let Ok(r) = r.get("/health", handle_health) else { return 1; };
+    let Ok(mut r) = r.post("/echo", handle_echo) else { return 1; };
+
+    let mk = |m: &str, p: &str, body: &[u8]| Request {
+        method: String::from(m), path: String::from(p), query: String::new(),
+        headers: Vec::new(), params: Vec::new(), body: body.to_vec(), protocol: String::from("HTTP/1.1"),
+    };
+    let resp_me = r.dispatch(mk("GET", "/users/me", &[]));
+    let resp_42 = r.dispatch(mk("GET", "/users/42", &[]));
+    let resp_413 = r.dispatch(mk("POST", "/echo", b"0123456789abcdef_OVER_LIMIT"));
+    let resp_429 = r.dispatch(mk("GET", "/health", &[]));
+    if resp_me.body.as_slice() != b"static-me"
+        || resp_42.body.as_slice() != b"{\"id\":\"42\"}"
+        || resp_413.status != 413
+        || resp_429.status != 429
+    {
+        println!("FAIL: router laws me={} 413={} 429={}", resp_me.status, resp_413.status, resp_429.status);
+        return 1;
+    }
+    println!("  [unit] rattle-cli + CRLF reject + duplicate reject + static>param + 413 + 429 OK");
+
+    // 3. Live loopback: HTTP/1.1 + WebSocket + HTTPS/2 (ALPN h2) + keep-alive throughput bench
+    let Ok(rt) = Runtime::new_current_thread() else { return 1; };
+    let ok = rt.block_on_with(|h| async move {
+        // 3a. HTTPS/2 (TLS 1.3 + ALPN h2)
+        let Ok(h2_listener) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return false; };
+        let Ok(h2_addr) = h2_listener.local_addr() else { return false; };
+        let scfg = ServerConfig::self_signed_os_random([0x33u8; 32], "localhost");
+        let acc = TlsAcceptor::new(scfg.with_alpn_h2());
+        let srv_h2 = h.spawn(async move {
+            let mut r = Router::new().get("/health", handle_health).unwrap().get("/users/:id", handle_user).unwrap();
+            let Ok((tcp, _)) = h2_listener.accept().await else { return false; };
+            serve_tls_conn(tcp, &acc, &mut r, 2).await == 2
+        });
+        let Ok(cli_tcp) = h.tcp_connect(h2_addr).await else { return false; };
+        let ccfg = ClientConfig::with_os_random("localhost");
+        let Ok(tls) = TlsConnector::new(ccfg.with_alpn_h2()).connect(cli_tcp).await else { return false; };
+        if tls.negotiated_alpn() != Some("h2") { return false; }
+        let Ok(mut h2c) = H2ClientConn::connect(tls).await else { return false; };
+        if h2c.send_request("GET", "/health", "https", "localhost", &[], &[]).await.is_err() { return false; }
+        let Ok(Some((_, r1))) = h2c.recv_response().await else { return false; };
+        if h2c.send_request("GET", "/users/99", "https", "localhost", &[], &[]).await.is_err() { return false; }
+        let Ok(Some((_, r2))) = h2c.recv_response().await else { return false; };
+        if r1.status != 200 || r1.body.as_slice() != b"{\"proto\":\"HTTP/2\"}" || r2.body.as_slice() != b"{\"id\":\"99\"}" {
+            println!("FAIL: HTTPS/2 response mismatch");
+            return false;
+        }
+        if srv_h2.await != Ok(true) { return false; }
+        println!("  [loopback] HTTPS/2 (TLS 1.3 + ALPN h2) + :param routing OK");
+
+        // 3b. WebSocket upgrade over serve_http1_conn
+        let Ok(ws_listener) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return false; };
+        let Ok(ws_addr) = ws_listener.local_addr() else { return false; };
+        let srv_ws = h.spawn(async move {
+            let mut r = Router::new();
+            let Ok((tcp, _)) = ws_listener.accept().await else { return false; };
+            serve_http1_conn(tcp, &mut r, 1).await == 1
+        });
+        let Ok(ws_tcp) = h.tcp_connect(ws_addr).await else { return false; };
+        let Ok(mut ws) = WebSocketStream::connect(ws_tcp, "localhost", "/ws").await else { return false; };
+        if ws.send_text("hello-rattle-web-ws").await.is_err() { return false; }
+        let Ok(msg) = ws.recv_message().await else { return false; };
+        let _ = ws.send_close().await;
+        if msg != WsMessage::Text(String::from("hello-rattle-web-ws")) || srv_ws.await != Ok(true) {
+            println!("FAIL: WebSocket echo mismatch");
+            return false;
+        }
+        println!("  [loopback] RFC 6455 WebSocket upgrade & echo OK");
+
+        // 3c. HTTP/1.1 keep-alive loopback throughput benchmark (1,000 requests)
+        let n_reqs: u32 = 1_000;
+        let Ok(b_listener) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return false; };
+        let Ok(b_addr) = b_listener.local_addr() else { return false; };
+        let srv_b = h.spawn(async move {
+            let mut r = Router::new().with_rate_limit(100_000, 0).get("/health", handle_health).unwrap();
+            let Ok((tcp, _)) = b_listener.accept().await else { return false; };
+            serve_http1_conn(tcp, &mut r, n_reqs).await == n_reqs
+        });
+        let Ok(mut cli_b) = h.tcp_connect(b_addr).await else { return false; };
+        let req_bytes = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut rbuf = [0u8; 512];
+        let t0 = monotonic_now_ms();
+        let mut k: u32 = 0;
+        while k < n_reqs {
+            if write_all(&pin mut cli_b, req_bytes).await.is_err() { return false; }
+            let Ok(rn) = read(&pin mut cli_b, &mut rbuf).await else { return false; };
+            if rn == 0 { return false; }
+            k = k.saturating_add(1);
+        }
+        let dt_ms = monotonic_now_ms().saturating_sub(t0);
+        let safe_ms = if dt_ms == 0 { 1 } else { dt_ms };
+        let rps = (n_reqs as u64).saturating_mul(1000) / safe_ms;
+        if srv_b.await != Ok(true) { return false; }
+        println!("  [bench] HTTP/1.1 keep-alive loopback: {n_reqs} reqs in {dt_ms} ms ({rps} req/s)");
+        true
+    });
+
+    if ok {
+        println!("PASS: rattle-web end-to-end suite (CLI + laws + HTTPS/2 + WS + HTTP/1.1 bench)");
+        0
+    } else {
+        println!("FAIL: rattle-web e2e");
+        1
+    }
+}

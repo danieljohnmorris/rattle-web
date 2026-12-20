@@ -1,0 +1,101 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone `#![total]` AnTT verification kernel for `rattle_web_core` (`0 axioms`, `0 holes`).
+
+#![total]
+
+pub const STATUS_OK: u16 = 200;
+pub const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
+pub const STATUS_TOO_MANY_REQUESTS: u16 = 429;
+
+pub fn header_byte_safe(b: u8) -> u8
+    ensures is_bool { result ≤ 1 }
+    ensures rejects_nul { (b ≡ 0) → (result ≡ 0) }
+    ensures rejects_lf { (b ≡ 10) → (result ≡ 0) }
+    ensures rejects_cr { (b ≡ 13) → (result ≡ 0) }
+    ensures accepts_other { (¬ (b ≡ 0)) → (¬ (b ≡ 10)) → (¬ (b ≡ 13)) → (result ≡ 1) }
+{
+    if b == 0 || b == 10 || b == 13 { 0 } else { 1 }
+}
+
+pub fn valid_status_code(code: u16) -> u8
+    ensures is_bool { result ≤ 1 }
+    ensures exact_range { (result ≡ 1) ↔ ((code ≥ 100) × (code ≤ 599)) }
+{
+    if code >= 100 && code <= 599 { 1 } else { 0 }
+}
+
+pub fn route_precedence(is_static: u8) -> u8
+    requires is_bool { is_static ≤ 1 }
+    ensures static_score { (is_static ≡ 1) → (result ≡ 2) }
+    ensures param_score { (is_static ≡ 0) → (result ≡ 1) }
+    ensures static_outranks_param { result ≥ 1 }
+{
+    if is_static == 1 { 2 } else { 1 }
+}
+
+pub struct RouteRegStep { pub next_count: u32, pub ok: u8 }
+
+pub fn route_register_step(existing_count: u32, is_duplicate: u8, max_routes: u32) -> RouteRegStep
+    requires valid { (existing_count ≤ max_routes) × (is_duplicate ≤ 1) }
+    ensures is_bool { result.ok ≤ 1 }
+    ensures bounded { result.next_count ≤ max_routes }
+    ensures rejects_duplicate { (is_duplicate ≡ 1) → (result.ok ≡ 0) × (result.next_count ≡ existing_count) }
+    ensures rejects_full { (existing_count ≡ max_routes) → (result.ok ≡ 0) × (result.next_count ≡ existing_count) }
+    ensures accepts_unique { (is_duplicate ≡ 0) × (existing_count < max_routes) → (result.ok ≡ 1) × (result.next_count ≡ existing_count + 1) }
+{
+    if is_duplicate == 1 || existing_count >= max_routes {
+        RouteRegStep { next_count: existing_count, ok: 0 }
+    } else {
+        RouteRegStep { next_count: existing_count + 1, ok: 1 }
+    }
+}
+
+pub fn body_limit_check(body_len: u64, max_body_bytes: u64) -> u16
+    ensures within_limit { (body_len ≤ max_body_bytes) → (result ≡ 200) }
+    ensures exceeds_limit { (body_len > max_body_bytes) → (result ≡ 413) }
+{
+    if body_len <= max_body_bytes { STATUS_OK } else { STATUS_PAYLOAD_TOO_LARGE }
+}
+
+pub struct RateLimitStep { pub next_tokens: u32, pub allowed: u8, pub status: u16 }
+
+pub fn rate_limit_step(tokens: u32, refill: u32, capacity: u32, cost: u32) -> RateLimitStep
+    requires valid { (tokens ≤ capacity) × (refill ≤ capacity) × (capacity ≤ 1000000) }
+    ensures is_bool { result.allowed ≤ 1 }
+    ensures capped { result.next_tokens ≤ capacity }
+    ensures status_when_allowed { (result.allowed ≡ 1) → (result.status ≡ 200) }
+    ensures status_when_denied { (result.allowed ≡ 0) → (result.status ≡ 429) }
+{
+    let sum = tokens + refill;
+    let avail = if sum > capacity { capacity } else { sum };
+    if avail >= cost {
+        RateLimitStep { next_tokens: avail - cost, allowed: 1, status: STATUS_OK }
+    } else {
+        RateLimitStep { next_tokens: avail, allowed: 0, status: STATUS_TOO_MANY_REQUESTS }
+    }
+}
+
+fn main() -> u8 {
+    let h_cr = header_byte_safe(13);
+    let h_lf = header_byte_safe(10);
+    let h_ok = header_byte_safe(65);
+    let st_ok = valid_status_code(200);
+    let st_bad = valid_status_code(99);
+    let p_stat = route_precedence(1);
+    let p_wild = route_precedence(0);
+    let RouteRegStep { next_count: c1, ok: r1 } = route_register_step(0, 0, 16);
+    let RouteRegStep { next_count: c2, ok: r2 } = route_register_step(c1, 1, 16);
+    let b_ok = body_limit_check(1024, 4096);
+    let b_big = body_limit_check(4097, 4096);
+    let RateLimitStep { next_tokens: t1, allowed: a1, status: rs1 } = rate_limit_step(1, 0, 4, 1);
+    let RateLimitStep { next_tokens: _, allowed: a2, status: rs2 } = rate_limit_step(t1, 0, 4, 1);
+    if h_cr == 0 && h_lf == 0 && h_ok == 1
+        && st_ok == 1 && st_bad == 0
+        && p_stat > p_wild
+        && r1 == 1 && c1 == 1 && r2 == 0 && c2 == 1
+        && b_ok == 200 && b_big == 413
+        && a1 == 1 && rs1 == 200 && a2 == 0 && rs2 == 429
+    { 0 } else { 1 }
+}

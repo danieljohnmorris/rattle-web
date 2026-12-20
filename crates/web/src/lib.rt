@@ -1,0 +1,12 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_web` — Pure-Rattle, zero-C, AnTT-verified async HTTP/1.1 + HTTPS/2 + WebSocket
+//! web framework uniting `rattle-async`, `rattle-tls`, `rattle-h2`, and `rattle-cli`.
+
+pub mod router;
+pub mod server;
+
+pub use rattle_web_core as core;
+pub use router::{HandlerFn, MiddlewareConfig, RateLimiter, Request, Response, RouteError, Router};
+pub use server::{ServerCliConfig, serve_h2_conn, serve_http1_conn, serve_tls_conn};

@@ -1,0 +1,10 @@
+name: Proof Gap
+description: Propose a new AnTT invariant or negative mutation test
+labels: ["verification", "antt"]
+body:
+  - type: textarea
+    id: invariant
+    attributes:
+      label: Invariant & Mutation
+    validations:
+      required: true

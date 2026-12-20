@@ -1,0 +1,17 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_web_core`: zero-OS-dep, AnTT-verified HTTP/1.1 & web router safety core.
+
+pub mod laws;
+pub mod http1;
+
+pub use crate::http1::{
+    ParseHttpError, ParsedHttp1Request, encode_http1_response, escape_json_str, header_safe_bytes,
+    match_route_pattern, parse_http1_request, query_param, split_path_query, status_reason,
+};
+pub use crate::laws::{
+    RateLimitStep, RouteRegStep, STATUS_OK, STATUS_PAYLOAD_TOO_LARGE, STATUS_TOO_MANY_REQUESTS,
+    body_limit_check, header_byte_safe, rate_limit_step, route_precedence, route_register_step,
+    valid_status_code,
+};

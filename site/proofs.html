@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AnTT Proofs — rattle-web v0.1.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar"><div class="stack-bar-inner"><span class="stack-brand">Rattle Verified Stack</span><nav class="stack-links"><a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a><a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a><a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a><a href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a><a href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a><a href="https://danieljohnmorris.github.io/rattle-web/" class="active">rattle-web</a><a href="https://danieljohnmorris.github.io/rattle-sqlite/">rattle-sqlite</a><a href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a></nav></div></div>
+  <header class="site-header"><div class="header-inner"><a class="logo" href="index.html"><span>rattle-web</span><span class="logo-ver">v0.1.0</span></a><nav class="nav-links"><a href="index.html">Overview</a><a href="guide.html">Guide &amp; Interop</a><a href="proofs.html" class="current">AnTT Proofs</a><a href="https://github.com/danieljohnmorris/rattle-web" class="nav-cta">GitHub</a></nav></div></header>
+  <main class="container" style="padding: 3rem 0 4rem;">
+    <h1>AnTT Proofs &amp; 18/18 Negative Mutation Suite</h1>
+    <p class="lead"><code>crates/core/tests/verify_web_core.rt</code> verifies with <code>#![total]</code>, <strong>0 axioms</strong>, and <strong>0 holes</strong> across <code>arm64-macos</code>, <code>aarch64-linux</code> (0 LSE, <code>FROM scratch</code>), and <code>x86_64-linux</code>.</p>
+    <table class="data-table">
+      <thead><tr><th>Mutation</th><th>Injected Bug</th><th>AnTT Verdict</th></tr></thead>
+      <tbody>
+        <tr><td><code>crlf-header-allowed</code></td><td>Permit <code>\r</code> (byte 13) in header values</td><td>REJECTED (3/3 targets)</td></tr>
+        <tr><td><code>duplicate-route-allowed</code></td><td>Allow duplicate <code>(method, pattern)</code> registration</td><td>REJECTED (3/3 targets)</td></tr>
+        <tr><td><code>param-beats-static</code></td><td>Give <code>:param</code> higher precedence than static path</td><td>REJECTED (3/3 targets)</td></tr>
+        <tr><td><code>body-limit-bypass</code></td><td>Return <code>200</code> instead of <code>413</code> over max body</td><td>REJECTED (3/3 targets)</td></tr>
+        <tr><td><code>rate-bucket-underflow</code></td><td>Allow token consumption when <code>avail &lt; cost</code></td><td>REJECTED (3/3 targets)</td></tr>
+        <tr><td><code>invalid-status-code</code></td><td>Accept HTTP status codes <code>&lt; 100</code></td><td>REJECTED (3/3 targets)</td></tr>
+      </tbody>
+    </table>
+  </main>
+  <footer class="site-footer"><div class="container"><span>rattle-web v0.1.0 · Apache-2.0</span><a href="index.html">Back to overview</a></div></footer>
+  <script src="app.js"></script>
+</body>
+</html>

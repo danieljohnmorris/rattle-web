@@ -1,0 +1,261 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Dual-protocol async web server (`HTTP/1.1`, `HTTPS/1.1`, `HTTPS/2` via `rattle-tls` ALPN `h2` +
+//! `rattle-h2`, and `RFC 6455 WebSocket`), plus `rattle-cli`-powered CLI configuration.
+
+use crate::router::{Request, Response, Router};
+use rattle_async_core::traits::{AsyncRead, AsyncWrite, read, write_all};
+use rattle_cli::{Arg, Command, ParseError};
+use rattle_h2::core::frame::{
+    WS_OP_BINARY, WS_OP_CLOSE, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT, decode_ws_frame, encode_ws_frame,
+};
+use rattle_h2::hpack::HeaderField;
+use rattle_h2::{H2ServerConfig, H2ServerConn, ws_accept_key};
+use rattle_tls::TlsAcceptor;
+use rattle_web_core::{
+    ParseHttpError, STATUS_PAYLOAD_TOO_LARGE, encode_http1_response, parse_http1_request,
+    split_path_query,
+};
+
+#[derive(Clone, Drop)]
+pub struct ServerCliConfig {
+    pub bind: String,
+    pub port: u16,
+    pub workers: u32,
+    pub tls: bool,
+    pub max_body_bytes: u64,
+    pub rate_limit: u32,
+}
+
+#[partial]
+fn parse_u64_str(s: &str, default_val: u64) -> u64 {
+    let b = s.as_bytes();
+    if b.is_empty() { return default_val; }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] < b'0' || b[i] > b'9' { return default_val; }
+        acc = acc.saturating_mul(10).saturating_add((b[i] - b'0') as u64);
+        i = i.saturating_add(1);
+    }
+    acc
+}
+
+impl ServerCliConfig {
+    /// Build a `rattle-cli` declarative schema (`--bind`, `--port`, `--workers`, `--tls`, `--max-body`, `--rate-limit`).
+    pub fn cli_command(app_name: &str, version: &str) -> Command {
+        Command::new(app_name)
+            .version(version)
+            .about("AnTT-verified pure-Rattle HTTP/1.1 + HTTPS/2 + WebSocket server")
+            .arg(Arg::option("bind").long("bind").short(b'b').default_value("127.0.0.1").help("Bind IPv4 address"))
+            .arg(Arg::option("port").long("port").short(b'p').default_value("8080").help("Listen TCP port"))
+            .arg(Arg::option("workers").long("workers").short(b'w').default_value("1").help("Worker count"))
+            .arg(Arg::flag("tls").long("tls").short(b't').help("Enable TLS 1.3 + ALPN h2"))
+            .arg(Arg::option("max-body").long("max-body").default_value("65536").help("Max request body bytes (413 above)"))
+            .arg(Arg::option("rate-limit").long("rate-limit").default_value("1000").help("Token-bucket burst cap (429 above)"))
+    }
+
+    #[partial]
+    pub fn parse_args(app_name: &str, version: &str, args: &[String]) -> Result<ServerCliConfig, ParseError> {
+        let cmd = ServerCliConfig::cli_command(app_name, version);
+        let m = cmd.try_parse(args)?;
+        let bind = String::from(m.get_one("bind").unwrap_or("127.0.0.1"));
+        let port_u64 = parse_u64_str(m.get_one("port").unwrap_or("8080"), 8080);
+        let port = if port_u64 > 65535 { 8080 } else { port_u64 as u16 };
+        let workers_u64 = parse_u64_str(m.get_one("workers").unwrap_or("1"), 1);
+        let workers = if workers_u64 == 0 || workers_u64 > 64 { 1 } else { workers_u64 as u32 };
+        let tls = m.get_flag("tls");
+        let max_body_bytes = parse_u64_str(m.get_one("max-body").unwrap_or("65536"), 65_536);
+        let rl_u64 = parse_u64_str(m.get_one("rate-limit").unwrap_or("1000"), 1000);
+        let rate_limit = if rl_u64 > 1_000_000 { 1_000_000 } else { rl_u64 as u32 };
+        Ok(ServerCliConfig { bind, port, workers, tls, max_body_bytes, rate_limit })
+    }
+}
+
+#[partial]
+fn find_header<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let mut i: usize = 0;
+    while i < headers.len() {
+        if headers[i].0.as_str() == key { return Some(headers[i].1.as_str()); }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Serve RFC 6455 WebSocket frames on an already-upgraded HTTP/1.1 connection (echo + Ping->Pong + Close).
+#[partial]
+async fn serve_upgraded_ws<S: AsyncRead + AsyncWrite + Drop>(
+    stream: &pin mut S,
+    initial_rx: Vec<u8>,
+) -> bool {
+    let mut rx = initial_rx;
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some((frame, used)) = decode_ws_frame(rx.as_slice(), true) {
+            let rem = if used < rx.len() { rx[used..].to_vec() } else { Vec::new() };
+            rx = rem;
+            if frame.opcode == WS_OP_CLOSE {
+                if let Some(close) = encode_ws_frame(WS_OP_CLOSE, true, &[], None) {
+                    let _ = write_all(&pin mut *stream, close.as_slice()).await;
+                }
+                return true;
+            } else if frame.opcode == WS_OP_PING {
+                if let Some(pong) = encode_ws_frame(WS_OP_PONG, true, frame.payload.as_slice(), None) {
+                    if write_all(&pin mut *stream, pong.as_slice()).await.is_err() { return false; }
+                }
+            } else if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+                if let Some(echo) = encode_ws_frame(frame.opcode, true, frame.payload.as_slice(), None) {
+                    if write_all(&pin mut *stream, echo.as_slice()).await.is_err() { return false; }
+                }
+            }
+            continue;
+        }
+        let Ok(n) = read(&pin mut *stream, &mut tmp).await else { return false; };
+        if n == 0 { return true; }
+        let take = if n <= tmp.len() { n } else { tmp.len() };
+        rx.extend_from_slice(&tmp[..take]);
+    }
+}
+
+/// Serve HTTP/1.1 (with keep-alive & automatic RFC 6455 WebSocket upgrade) on any `AsyncRead + AsyncWrite`.
+#[partial]
+pub async fn serve_http1_conn<S: AsyncRead + AsyncWrite + Drop>(
+    stream: S,
+    router: &mut Router,
+    max_requests: u32,
+) -> u32 {
+    let mut pinned = Box::pin(stream);
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let mut served: u32 = 0;
+
+    while served < max_requests {
+        match parse_http1_request(buf.as_slice(), router.middleware.max_body_bytes) {
+            Ok((parsed, used)) => {
+                let rem = if used < buf.len() { buf[used..].to_vec() } else { Vec::new() };
+                buf = rem;
+
+                // Automatic RFC 6455 WebSocket upgrade when `Upgrade: websocket` + `Sec-WebSocket-Key` present!
+                if let (Some(upg), Some(ws_key)) = (
+                    find_header(parsed.headers.as_slice(), "upgrade"),
+                    find_header(parsed.headers.as_slice(), "sec-websocket-key"),
+                ) {
+                    if upg == "websocket" || upg == "WebSocket" {
+                        let accept = ws_accept_key(ws_key);
+                        let mut hs = String::from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+                        hs.push_str(accept.as_str());
+                        hs.push_str("\r\n\r\n");
+                        if write_all(pinned.as_mut(), hs.as_bytes()).await.is_ok() {
+                            let _ = serve_upgraded_ws(pinned.as_mut(), buf).await;
+                            served = served.saturating_add(1);
+                        }
+                        return served;
+                    }
+                }
+
+                let conn_close = find_header(parsed.headers.as_slice(), "connection") == Some("close");
+                let req = Request {
+                    method: parsed.method,
+                    path: parsed.path,
+                    query: parsed.query,
+                    headers: parsed.headers,
+                    params: Vec::new(),
+                    body: parsed.body,
+                    protocol: String::from("HTTP/1.1"),
+                };
+                let resp = router.dispatch(req);
+                if let Some(wire) = encode_http1_response(resp.status, resp.headers.as_slice(), resp.body.as_slice()) {
+                    if write_all(pinned.as_mut(), wire.as_slice()).await.is_err() { return served; }
+                }
+                served = served.saturating_add(1);
+                if conn_close { return served; }
+            }
+            Err(ParseHttpError::PayloadTooLarge) => {
+                let resp = Response::status_text(STATUS_PAYLOAD_TOO_LARGE, "Payload Too Large");
+                if let Some(wire) = encode_http1_response(resp.status, resp.headers.as_slice(), resp.body.as_slice()) {
+                    let _ = write_all(pinned.as_mut(), wire.as_slice()).await;
+                }
+                return served.saturating_add(1);
+            }
+            Err(ParseHttpError::Malformed) => {
+                let resp = Response::status_text(400, "Bad Request");
+                if let Some(wire) = encode_http1_response(resp.status, resp.headers.as_slice(), resp.body.as_slice()) {
+                    let _ = write_all(pinned.as_mut(), wire.as_slice()).await;
+                }
+                return served;
+            }
+            Err(ParseHttpError::Incomplete) => {
+                let Ok(n) = read(pinned.as_mut(), &mut tmp).await else { return served; };
+                if n == 0 { return served; }
+                let take = if n <= tmp.len() { n } else { tmp.len() };
+                buf.extend_from_slice(&tmp[..take]);
+            }
+        }
+    }
+    served
+}
+
+/// Serve multiplexed HTTP/2 (RFC 9113) via `rattle-h2 v0.2.0` on any `AsyncRead + AsyncWrite`.
+#[partial]
+pub async fn serve_h2_conn<S: AsyncRead + AsyncWrite + Drop>(
+    stream: S,
+    router: &mut Router,
+    max_requests: u32,
+) -> u32 {
+    let Ok(mut conn) = H2ServerConn::accept(stream, H2ServerConfig::default_config()).await else {
+        return 0;
+    };
+    let mut served: u32 = 0;
+    while served < max_requests {
+        match conn.next_request().await {
+            Ok(Some(h2req)) => {
+                let (path, query) = split_path_query(h2req.path.as_str());
+                let mut hdrs: Vec<(String, String)> = Vec::with_capacity(h2req.headers.len());
+                let mut i: usize = 0;
+                while i < h2req.headers.len() {
+                    hdrs.push((h2req.headers[i].name.clone(), h2req.headers[i].value.clone()));
+                    i = i.saturating_add(1);
+                }
+                let req = Request {
+                    method: h2req.method,
+                    path,
+                    query,
+                    headers: hdrs,
+                    params: Vec::new(),
+                    body: h2req.body,
+                    protocol: String::from("HTTP/2"),
+                };
+                let resp = router.dispatch(req);
+                let mut out_hdrs: Vec<HeaderField> = Vec::with_capacity(resp.headers.len());
+                let mut j: usize = 0;
+                while j < resp.headers.len() {
+                    out_hdrs.push(HeaderField::new(resp.headers[j].0.as_str(), resp.headers[j].1.as_str()));
+                    j = j.saturating_add(1);
+                }
+                let h2resp = rattle_h2::H2Response::new(resp.status, out_hdrs, resp.body);
+                if conn.send_response(h2req.stream_id, h2resp).await.is_err() { return served; }
+                served = served.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+    served
+}
+
+/// Accept a pure-Rattle TLS 1.3 connection via `rattle-tls v0.2.0`, automatically routing
+/// ALPN `"h2"` connections to `serve_h2_conn` and HTTP/1.1/WSS connections to `serve_http1_conn`!
+#[partial]
+pub async fn serve_tls_conn<S: AsyncRead + AsyncWrite + Drop>(
+    stream: S,
+    acceptor: &TlsAcceptor,
+    router: &mut Router,
+    max_requests: u32,
+) -> u32 {
+    let Ok(tls) = acceptor.accept(stream).await else { return 0; };
+    if tls.negotiated_alpn() == Some("h2") {
+        serve_h2_conn(tls, router, max_requests).await
+    } else {
+        serve_http1_conn(tls, router, max_requests).await
+    }
+}

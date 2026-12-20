@@ -1,0 +1,302 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle zero-`unsafe` HTTP/1.1 codec, `:param` route matcher, query parser, and JSON escaper,
+//! wired directly to AnTT-proved `laws.rt` header safety, status bounds, route precedence, and body limits.
+
+use crate::laws::{body_limit_check, header_byte_safe, route_precedence, valid_status_code};
+
+/// Validate that every byte in an HTTP header name or value satisfies AnTT-proved `header_byte_safe`
+/// (zero `\r`, `\n`, or `\0` -> CRLF header injection is structurally impossible).
+#[partial]
+pub fn header_safe_bytes(bytes: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if header_byte_safe(bytes[i]) == 0 { return false; }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct ParsedHttp1Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ParseHttpError {
+    Incomplete,
+    Malformed,
+    PayloadTooLarge,
+}
+
+#[partial]
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() { return None; }
+    let limit = hay.len().saturating_sub(needle.len());
+    let mut i: usize = 0;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: usize = 0;
+        while j < needle.len() {
+            if hay[i.saturating_add(j)] != needle[j] { ok = false; break; }
+            j = j.saturating_add(1);
+        }
+        if ok { return Some(i); }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[partial]
+fn ascii_lower(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        out.push(if c >= b'A' && c <= b'Z' { c.saturating_add(32) } else { c });
+        i = i.saturating_add(1);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::new())
+}
+
+#[partial]
+fn trim_ascii(b: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    let mut end: usize = b.len();
+    while start < end && (b[start] == b' ' || b[start] == b'\t' || b[start] == b'\r' || b[start] == b'\n') {
+        start = start.saturating_add(1);
+    }
+    while end > start && (b[end.saturating_sub(1)] == b' ' || b[end.saturating_sub(1)] == b'\t' || b[end.saturating_sub(1)] == b'\r' || b[end.saturating_sub(1)] == b'\n') {
+        end = end.saturating_sub(1);
+    }
+    &b[start..end]
+}
+
+#[partial]
+fn parse_u64_ascii(b: &[u8]) -> Option<u64> {
+    let t = trim_ascii(b);
+    if t.is_empty() { return None; }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < t.len() {
+        if t[i] < b'0' || t[i] > b'9' { return None; }
+        acc = acc.saturating_mul(10).saturating_add((t[i] - b'0') as u64);
+        i = i.saturating_add(1);
+    }
+    Some(acc)
+}
+
+/// Split target `"/users/42?sort=asc"` into `(path, query)`.
+#[partial]
+pub fn split_path_query(target: &str) -> (String, String) {
+    let b = target.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == b'?' {
+            let p = core::str::from_utf8(&b[..i]).unwrap_or("/");
+            let q = core::str::from_utf8(&b[i.saturating_add(1)..]).unwrap_or("");
+            return (String::from(p), String::from(q));
+        }
+        i = i.saturating_add(1);
+    }
+    (String::from(target), String::new())
+}
+
+/// Parse an HTTP/1.1 request from a buffer, enforcing AnTT-proved `body_limit_check`.
+#[partial]
+pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHttp1Request, usize), ParseHttpError> {
+    let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
+        if buf.len() > 65_536 { return Err(ParseHttpError::Malformed); }
+        return Err(ParseHttpError::Incomplete);
+    };
+    let head = &buf[..hdr_end];
+    let body_start = hdr_end.saturating_add(4);
+
+    let first_eol = find_subslice(head, b"\r\n").unwrap_or(head.len());
+    let req_line = &head[..first_eol];
+    let Some(sp1) = find_subslice(req_line, b" ") else { return Err(ParseHttpError::Malformed); };
+    let rest1 = &req_line[sp1.saturating_add(1)..];
+    let Some(sp2) = find_subslice(rest1, b" ") else { return Err(ParseHttpError::Malformed); };
+    let Ok(method_s) = core::str::from_utf8(&req_line[..sp1]) else { return Err(ParseHttpError::Malformed); };
+    let Ok(target_s) = core::str::from_utf8(&rest1[..sp2]) else { return Err(ParseHttpError::Malformed); };
+    let (path, query) = split_path_query(target_s);
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_len: u64 = 0;
+    let mut pos = if first_eol < head.len() { first_eol.saturating_add(2) } else { head.len() };
+    while pos < head.len() {
+        let rel = &head[pos..];
+        let eol = find_subslice(rel, b"\r\n").unwrap_or(rel.len());
+        let line = &rel[..eol];
+        if let Some(col) = find_subslice(line, b":") {
+            let kb = trim_ascii(&line[..col]);
+            let vb = trim_ascii(&line[col.saturating_add(1)..]);
+            if let (Ok(ks), Ok(vs)) = (core::str::from_utf8(kb), core::str::from_utf8(vb)) {
+                let kl = ascii_lower(ks);
+                if kl == "content-length" {
+                    let Some(cl) = parse_u64_ascii(vb) else { return Err(ParseHttpError::Malformed); };
+                    content_len = cl;
+                }
+                headers.push((kl, String::from(vs)));
+            }
+        }
+        pos = pos.saturating_add(eol).saturating_add(2);
+    }
+
+    if body_limit_check(content_len, max_body_bytes) != 200 {
+        return Err(ParseHttpError::PayloadTooLarge);
+    }
+    let cl_usize = content_len as usize;
+    let total = body_start.saturating_add(cl_usize);
+    if buf.len() < total { return Err(ParseHttpError::Incomplete); }
+    let body = buf[body_start..total].to_vec();
+    Ok((ParsedHttp1Request { method: String::from(method_s), path, query, headers, body }, total))
+}
+
+#[partial]
+fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
+    if v == 0 { out.push(b'0'); return; }
+    let mut d: Vec<u8> = Vec::with_capacity(20);
+    while v > 0 { d.push(b'0'.saturating_add((v % 10) as u8)); v /= 10; }
+    let mut i = d.len();
+    while i > 0 { i = i.saturating_sub(1); out.push(d[i]); }
+}
+
+pub fn status_reason(code: u16) -> &'static str {
+    if code == 101 { "Switching Protocols" }
+    else if code == 200 { "OK" }
+    else if code == 201 { "Created" }
+    else if code == 204 { "No Content" }
+    else if code == 400 { "Bad Request" }
+    else if code == 404 { "Not Found" }
+    else if code == 405 { "Method Not Allowed" }
+    else if code == 413 { "Payload Too Large" }
+    else if code == 429 { "Too Many Requests" }
+    else if code == 500 { "Internal Server Error" }
+    else { "OK" }
+}
+
+/// Serialize an HTTP/1.1 response, strictly enforcing AnTT-proved `valid_status_code` and `header_safe_bytes`.
+#[partial]
+pub fn encode_http1_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
+    if valid_status_code(status) == 0 { return None; }
+    let mut out = Vec::with_capacity(128 + body.len());
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_u64_ascii(&mut out, status as u64);
+    out.push(b' ');
+    out.extend_from_slice(status_reason(status).as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    let mut has_cl = false;
+    let mut i: usize = 0;
+    while i < headers.len() {
+        let kb = headers[i].0.as_bytes();
+        let vb = headers[i].1.as_bytes();
+        if kb.is_empty() || !header_safe_bytes(kb) || !header_safe_bytes(vb) { return None; }
+        if ascii_lower(headers[i].0.as_str()) == "content-length" { has_cl = true; }
+        out.extend_from_slice(kb);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(vb);
+        out.extend_from_slice(b"\r\n");
+        i = i.saturating_add(1);
+    }
+    if !has_cl {
+        out.extend_from_slice(b"content-length: ");
+        push_u64_ascii(&mut out, body.len() as u64);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+/// Split a URL path into non-empty `/` segments.
+#[partial]
+fn split_segments(path: &str) -> Vec<String> {
+    let b = path.as_bytes();
+    let mut segs: Vec<String> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' {
+            if i > start {
+                if let Ok(s) = core::str::from_utf8(&b[start..i]) { segs.push(String::from(s)); }
+            }
+            start = i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    segs
+}
+
+/// Match `pattern` (e.g. `"/users/:id/posts"`) against `path`, returning `(precedence_score, extracted_params)`.
+/// Uses AnTT-proved `route_precedence` so static segments strictly outrank `:param` wildcards.
+#[partial]
+pub fn match_route_pattern(pattern: &str, path: &str) -> Option<(u32, Vec<(String, String)>)> {
+    let psegs = split_segments(pattern);
+    let rsegs = split_segments(path);
+    if psegs.len() != rsegs.len() { return None; }
+    let mut score: u32 = 0;
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut i: usize = 0;
+    while i < psegs.len() {
+        let pb = psegs[i].as_bytes();
+        if !pb.is_empty() && pb[0] == b':' {
+            let k = core::str::from_utf8(&pb[1..]).unwrap_or("");
+            params.push((String::from(k), rsegs[i].clone()));
+            score = score.saturating_add(route_precedence(0) as u32);
+        } else if psegs[i] == rsegs[i] {
+            score = score.saturating_add(route_precedence(1) as u32);
+        } else {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    Some((score, params))
+}
+
+/// Lookup a single key in a query string (`"page=2&sort=desc"`).
+#[partial]
+pub fn query_param(raw_query: &str, key: &str) -> Option<String> {
+    let b = raw_query.as_bytes();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'&' {
+            let part = &b[start..i];
+            if let Some(eq) = find_subslice(part, b"=") {
+                if let (Ok(k), Ok(v)) = (core::str::from_utf8(&part[..eq]), core::str::from_utf8(&part[eq.saturating_add(1)..])) {
+                    if k == key { return Some(String::from(v)); }
+                }
+            }
+            start = i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Escape a string for safe JSON string literals.
+#[partial]
+pub fn escape_json_str(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len().saturating_add(8));
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' { out.extend_from_slice(b"\\\""); }
+        else if c == b'\\' { out.extend_from_slice(b"\\\\"); }
+        else if c == b'\n' { out.extend_from_slice(b"\\n"); }
+        else if c == b'\r' { out.extend_from_slice(b"\\r"); }
+        else if c == b'\t' { out.extend_from_slice(b"\\t"); }
+        else if c >= 0x20 { out.push(c); }
+        i = i.saturating_add(1);
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::new())
+}
