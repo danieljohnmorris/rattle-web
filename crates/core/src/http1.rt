@@ -6,7 +6,7 @@
 
 use crate::laws::{body_limit_check, header_byte_safe, route_precedence, valid_status_code};
 
-/// Validate that every byte in an HTTP header name or value satisfies AnTT-proved `header_byte_safe`
+/// Validate that every byte in an HTTP header value satisfies AnTT-proved `header_byte_safe`
 /// (zero `\r`, `\n`, or `\0` -> CRLF header injection is structurally impossible).
 #[partial]
 pub fn header_safe_bytes(bytes: &[u8]) -> bool {
@@ -16,6 +16,60 @@ pub fn header_safe_bytes(bytes: &[u8]) -> bool {
         i = i.saturating_add(1);
     }
     true
+}
+
+/// Validate that an HTTP header field-name is a non-empty RFC 9110 token (`tchar+`)
+/// and passes AnTT-proved `header_byte_safe` (rejects `:`, SP, HTAB, CR, LF, NUL, CTLs).
+#[partial]
+pub fn header_name_safe_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() { return false; }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if header_byte_safe(c) == 0 { return false; }
+        let is_alnum = (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z');
+        let is_sym = c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&'
+            || c == b'\'' || c == b'*' || c == b'+' || c == b'-' || c == b'.'
+            || c == b'^' || c == b'_' || c == b'`' || c == b'|' || c == b'~';
+        if !is_alnum && !is_sym { return false; }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// ASCII case-insensitive equality for HTTP header names, methods, and tokens.
+#[partial]
+pub fn ascii_eq_ignore_case(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() { return false; }
+    let mut i: usize = 0;
+    while i < ab.len() {
+        let ca = if ab[i] >= b'A' && ab[i] <= b'Z' { ab[i].saturating_add(32) } else { ab[i] };
+        let cb = if bb[i] >= b'A' && bb[i] <= b'Z' { bb[i].saturating_add(32) } else { bb[i] };
+        if ca != cb { return false; }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+/// Return true if comma-separated HTTP header value `val` contains `token` (ASCII case-insensitive).
+#[partial]
+pub fn header_contains_token(val: &str, token: &str) -> bool {
+    let b = val.as_bytes();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b',' {
+            let part = trim_ows(&b[start..i]);
+            if let Ok(s) = core::str::from_utf8(part) {
+                if ascii_eq_ignore_case(s, token) { return true; }
+            }
+            start = i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    false
 }
 
 #[derive(Clone, Drop, PartialEq, Eq)]
@@ -66,13 +120,13 @@ fn ascii_lower(s: &str) -> String {
 }
 
 #[partial]
-fn trim_ascii(b: &[u8]) -> &[u8] {
+fn trim_ows(b: &[u8]) -> &[u8] {
     let mut start: usize = 0;
     let mut end: usize = b.len();
-    while start < end && (b[start] == b' ' || b[start] == b'\t' || b[start] == b'\r' || b[start] == b'\n') {
+    while start < end && (b[start] == b' ' || b[start] == b'\t') {
         start = start.saturating_add(1);
     }
-    while end > start && (b[end.saturating_sub(1)] == b' ' || b[end.saturating_sub(1)] == b'\t' || b[end.saturating_sub(1)] == b'\r' || b[end.saturating_sub(1)] == b'\n') {
+    while end > start && (b[end.saturating_sub(1)] == b' ' || b[end.saturating_sub(1)] == b'\t') {
         end = end.saturating_sub(1);
     }
     &b[start..end]
@@ -80,13 +134,14 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
 
 #[partial]
 fn parse_u64_ascii(b: &[u8]) -> Option<u64> {
-    let t = trim_ascii(b);
+    let t = trim_ows(b);
     if t.is_empty() { return None; }
     let mut acc: u64 = 0;
     let mut i: usize = 0;
     while i < t.len() {
         if t[i] < b'0' || t[i] > b'9' { return None; }
-        acc = acc.saturating_mul(10).saturating_add((t[i] - b'0') as u64);
+        let mul = acc.checked_mul(10)?;
+        acc = mul.checked_add((t[i] - b'0') as u64)?;
         i = i.saturating_add(1);
     }
     Some(acc)
@@ -108,7 +163,8 @@ pub fn split_path_query(target: &str) -> (String, String) {
     (String::from(target), String::new())
 }
 
-/// Parse an HTTP/1.1 request from a buffer, enforcing AnTT-proved `body_limit_check`.
+/// Parse an HTTP/1.1 request from a buffer, enforcing AnTT-proved `body_limit_check`,
+/// rejecting TE.CL / CL.CL smuggling, obs-fold, whitespace before `:`, and invalid header names.
 #[partial]
 pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHttp1Request, usize), ParseHttpError> {
     let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
@@ -120,40 +176,76 @@ pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHtt
 
     let first_eol = find_subslice(head, b"\r\n").unwrap_or(head.len());
     let req_line = &head[..first_eol];
+    if !header_safe_bytes(req_line) { return Err(ParseHttpError::Malformed); }
     let Some(sp1) = find_subslice(req_line, b" ") else { return Err(ParseHttpError::Malformed); };
     let rest1 = &req_line[sp1.saturating_add(1)..];
     let Some(sp2) = find_subslice(rest1, b" ") else { return Err(ParseHttpError::Malformed); };
-    let Ok(method_s) = core::str::from_utf8(&req_line[..sp1]) else { return Err(ParseHttpError::Malformed); };
-    let Ok(target_s) = core::str::from_utf8(&rest1[..sp2]) else { return Err(ParseHttpError::Malformed); };
+    let method_b = &req_line[..sp1];
+    let target_b = &rest1[..sp2];
+    let version_b = &rest1[sp2.saturating_add(1)..];
+    if !header_name_safe_bytes(method_b) || target_b.is_empty() {
+        return Err(ParseHttpError::Malformed);
+    }
+    if version_b != b"HTTP/1.1" && version_b != b"HTTP/1.0" {
+        return Err(ParseHttpError::Malformed);
+    }
+    let Ok(method_s) = core::str::from_utf8(method_b) else { return Err(ParseHttpError::Malformed); };
+    let Ok(target_s) = core::str::from_utf8(target_b) else { return Err(ParseHttpError::Malformed); };
     let (path, query) = split_path_query(target_s);
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_len: u64 = 0;
+    let mut has_cl = false;
+    let mut has_te = false;
     let mut pos = if first_eol < head.len() { first_eol.saturating_add(2) } else { head.len() };
     while pos < head.len() {
         let rel = &head[pos..];
         let eol = find_subslice(rel, b"\r\n").unwrap_or(rel.len());
         let line = &rel[..eol];
-        if let Some(col) = find_subslice(line, b":") {
-            let kb = trim_ascii(&line[..col]);
-            let vb = trim_ascii(&line[col.saturating_add(1)..]);
-            if let (Ok(ks), Ok(vs)) = (core::str::from_utf8(kb), core::str::from_utf8(vb)) {
-                let kl = ascii_lower(ks);
-                if kl == "content-length" {
-                    let Some(cl) = parse_u64_ascii(vb) else { return Err(ParseHttpError::Malformed); };
-                    content_len = cl;
-                }
-                headers.push((kl, String::from(vs)));
-            }
+        // Reject empty header lines and obs-fold (RFC 9112 §5.2).
+        if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
+            return Err(ParseHttpError::Malformed);
         }
+        let Some(col) = find_subslice(line, b":") else {
+            return Err(ParseHttpError::Malformed);
+        };
+        // Reject whitespace before `:` and any non-tchar byte in header field-name (RFC 9112 §5.1).
+        let kb = &line[..col];
+        if !header_name_safe_bytes(kb) {
+            return Err(ParseHttpError::Malformed);
+        }
+        let vb = trim_ows(&line[col.saturating_add(1)..]);
+        if !header_safe_bytes(vb) {
+            return Err(ParseHttpError::Malformed);
+        }
+        let (Ok(ks), Ok(vs)) = (core::str::from_utf8(kb), core::str::from_utf8(vb)) else {
+            return Err(ParseHttpError::Malformed);
+        };
+        let kl = ascii_lower(ks);
+        if kl == "transfer-encoding" {
+            has_te = true;
+        } else if kl == "content-length" {
+            if has_cl { return Err(ParseHttpError::Malformed); }
+            let Some(cl) = parse_u64_ascii(vb) else { return Err(ParseHttpError::Malformed); };
+            has_cl = true;
+            content_len = cl;
+        }
+        headers.push((kl, String::from(vs)));
         pos = pos.saturating_add(eol).saturating_add(2);
+    }
+
+    // Reject Transfer-Encoding (prevents TE.CL / CL.TE / unsupported chunked smuggling).
+    if has_te {
+        return Err(ParseHttpError::Malformed);
     }
 
     if body_limit_check(content_len, max_body_bytes) != 200 {
         return Err(ParseHttpError::PayloadTooLarge);
     }
     let cl_usize = content_len as usize;
-    let total = body_start.saturating_add(cl_usize);
+    let Some(total) = body_start.checked_add(cl_usize) else {
+        return Err(ParseHttpError::PayloadTooLarge);
+    };
     if buf.len() < total { return Err(ParseHttpError::Incomplete); }
     let body = buf[body_start..total].to_vec();
     Ok((ParsedHttp1Request { method: String::from(method_s), path, query, headers, body }, total))
@@ -173,7 +265,9 @@ pub fn status_reason(code: u16) -> &'static str {
     else if code == 200 { "OK" }
     else if code == 201 { "Created" }
     else if code == 204 { "No Content" }
+    else if code == 304 { "Not Modified" }
     else if code == 400 { "Bad Request" }
+    else if code == 403 { "Forbidden" }
     else if code == 404 { "Not Found" }
     else if code == 405 { "Method Not Allowed" }
     else if code == 413 { "Payload Too Large" }
@@ -182,11 +276,20 @@ pub fn status_reason(code: u16) -> &'static str {
     else { "OK" }
 }
 
-/// Serialize an HTTP/1.1 response, strictly enforcing AnTT-proved `valid_status_code` and `header_safe_bytes`.
+/// Serialize an HTTP/1.1 response with request-method & bodyless-status awareness (RFC 9112 §6.3),
+/// strictly enforcing AnTT-proved `valid_status_code`, `header_name_safe_bytes`, and `header_safe_bytes`.
 #[partial]
-pub fn encode_http1_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
+pub fn encode_http1_response_for_method(
+    method: &str,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<Vec<u8>> {
     if valid_status_code(status) == 0 { return None; }
-    let mut out = Vec::with_capacity(128 + body.len());
+    let forbid_cl = (status >= 100 && status <= 199) || status == 204;
+    let no_body = forbid_cl || status == 304 || ascii_eq_ignore_case(method, "HEAD");
+
+    let mut out = Vec::with_capacity(128 + if no_body { 0 } else { body.len() });
     out.extend_from_slice(b"HTTP/1.1 ");
     push_u64_ascii(&mut out, status as u64);
     out.push(b' ');
@@ -198,22 +301,78 @@ pub fn encode_http1_response(status: u16, headers: &[(String, String)], body: &[
     while i < headers.len() {
         let kb = headers[i].0.as_bytes();
         let vb = headers[i].1.as_bytes();
-        if kb.is_empty() || !header_safe_bytes(kb) || !header_safe_bytes(vb) { return None; }
-        if ascii_lower(headers[i].0.as_str()) == "content-length" { has_cl = true; }
+        if !header_name_safe_bytes(kb) || !header_safe_bytes(vb) { return None; }
+        if ascii_eq_ignore_case(headers[i].0.as_str(), "content-length") {
+            if forbid_cl {
+                i = i.saturating_add(1);
+                continue;
+            }
+            has_cl = true;
+        }
         out.extend_from_slice(kb);
         out.extend_from_slice(b": ");
         out.extend_from_slice(vb);
         out.extend_from_slice(b"\r\n");
         i = i.saturating_add(1);
     }
-    if !has_cl {
+    if !has_cl && !forbid_cl && status != 304 {
         out.extend_from_slice(b"content-length: ");
         push_u64_ascii(&mut out, body.len() as u64);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    if !no_body {
+        out.extend_from_slice(body);
+    }
     Some(out)
+}
+
+/// Serialize an HTTP/1.1 response, strictly enforcing AnTT-proved `valid_status_code`,
+/// `header_name_safe_bytes`, and `header_safe_bytes`.
+#[partial]
+pub fn encode_http1_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
+    encode_http1_response_for_method("GET", status, headers, body)
+}
+
+/// Normalize a route pattern to a canonical duplicate-detection key:
+/// trims leading/trailing/repeated slashes and collapses `:param` names to `:*`.
+#[partial]
+pub fn canonical_route_key(pattern: &str) -> String {
+    let segs = split_segments(pattern);
+    if segs.is_empty() { return String::from("/"); }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < segs.len() {
+        out.push('/');
+        let sb = segs[i].as_bytes();
+        if !sb.is_empty() && sb[0] == b':' {
+            out.push_str(":*");
+        } else {
+            out.push_str(segs[i].as_str());
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// Compare specificity of two matching route patterns lexicographically segment-by-segment.
+/// Returns `1` if `a` is strictly more specific than `b`, `-1` if less specific, `0` if tied.
+#[partial]
+pub fn compare_route_specificity(a: &str, b: &str) -> i32 {
+    let asegs = split_segments(a);
+    let bsegs = split_segments(b);
+    let n = if asegs.len() < bsegs.len() { asegs.len() } else { bsegs.len() };
+    let mut i: usize = 0;
+    while i < n {
+        let a_static: u8 = if !asegs[i].as_bytes().is_empty() && asegs[i].as_bytes()[0] == b':' { 0 } else { 1 };
+        let b_static: u8 = if !bsegs[i].as_bytes().is_empty() && bsegs[i].as_bytes()[0] == b':' { 0 } else { 1 };
+        let pa = route_precedence(a_static);
+        let pb = route_precedence(b_static);
+        if pa > pb { return 1; }
+        if pa < pb { return -1; }
+        i = i.saturating_add(1);
+    }
+    0
 }
 
 /// Split a URL path into non-empty `/` segments.
@@ -282,7 +441,11 @@ pub fn query_param(raw_query: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Escape a string for safe JSON string literals.
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { b'0'.saturating_add(n) } else { b'a'.saturating_add(n.saturating_sub(10)) }
+}
+
+/// Escape a string for safe JSON string literals (RFC 8259 §7, preserving all control chars).
 #[partial]
 pub fn escape_json_str(s: &str) -> String {
     let b = s.as_bytes();
@@ -292,10 +455,18 @@ pub fn escape_json_str(s: &str) -> String {
         let c = b[i];
         if c == b'"' { out.extend_from_slice(b"\\\""); }
         else if c == b'\\' { out.extend_from_slice(b"\\\\"); }
+        else if c == 0x08 { out.extend_from_slice(b"\\b"); }
+        else if c == 0x0c { out.extend_from_slice(b"\\f"); }
         else if c == b'\n' { out.extend_from_slice(b"\\n"); }
         else if c == b'\r' { out.extend_from_slice(b"\\r"); }
         else if c == b'\t' { out.extend_from_slice(b"\\t"); }
-        else if c >= 0x20 { out.push(c); }
+        else if c < 0x20 {
+            out.extend_from_slice(b"\\u00");
+            out.push(hex_nibble((c >> 4) & 0x0f));
+            out.push(hex_nibble(c & 0x0f));
+        } else {
+            out.push(c);
+        }
         i = i.saturating_add(1);
     }
     String::from_utf8(out).unwrap_or_else(|_| String::new())

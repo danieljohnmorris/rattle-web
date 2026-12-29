@@ -7,7 +7,9 @@ pub mod laws;
 pub mod http1;
 
 pub use crate::http1::{
-    ParseHttpError, ParsedHttp1Request, encode_http1_response, escape_json_str, header_safe_bytes,
+    ParseHttpError, ParsedHttp1Request, ascii_eq_ignore_case, canonical_route_key,
+    compare_route_specificity, encode_http1_response, encode_http1_response_for_method,
+    escape_json_str, header_contains_token, header_name_safe_bytes, header_safe_bytes,
     match_route_pattern, parse_http1_request, query_param, split_path_query, status_reason,
 };
 pub use crate::laws::{

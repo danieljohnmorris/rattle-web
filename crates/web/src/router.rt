@@ -6,10 +6,12 @@
 //! and token-bucket rate limiting.
 
 use rattle_web_core::{
-    STATUS_PAYLOAD_TOO_LARGE, STATUS_TOO_MANY_REQUESTS, body_limit_check, escape_json_str,
+    STATUS_PAYLOAD_TOO_LARGE, STATUS_TOO_MANY_REQUESTS, ascii_eq_ignore_case, body_limit_check,
+    canonical_route_key, compare_route_specificity, escape_json_str, header_name_safe_bytes,
     header_safe_bytes, match_route_pattern, query_param, rate_limit_step, route_register_step,
     valid_status_code,
 };
+use std::time::Instant;
 
 pub const MAX_ROUTES: u32 = 256;
 
@@ -45,7 +47,9 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         let mut i: usize = 0;
         while i < self.headers.len() {
-            if self.headers[i].0.as_str() == name { return Some(self.headers[i].1.as_str()); }
+            if ascii_eq_ignore_case(self.headers[i].0.as_str(), name) {
+                return Some(self.headers[i].1.as_str());
+            }
             i = i.saturating_add(1);
         }
         None
@@ -102,12 +106,12 @@ impl Response {
         Response::ok_json(s.as_str())
     }
 
-    /// Append a header ONLY if both name and value pass AnTT-proved `header_safe_bytes`
-    /// (zero `\r`, `\n`, `\0` — structurally prevents CRLF response splitting).
+    /// Append a header ONLY if name passes `header_name_safe_bytes` (valid RFC 9110 token, no `:`,
+    /// whitespace, CR, LF, NUL) and value passes AnTT-proved `header_safe_bytes`.
     #[partial]
     pub fn with_header(mut self, name: &str, value: &str) -> Result<Response, &'static str> {
-        if name.is_empty() || !header_safe_bytes(name.as_bytes()) || !header_safe_bytes(value.as_bytes()) {
-            return Err("CRLF or NUL byte rejected in HTTP header");
+        if !header_name_safe_bytes(name.as_bytes()) || !header_safe_bytes(value.as_bytes()) {
+            return Err("Invalid byte rejected in HTTP header");
         }
         self.headers.push((String::from(name), String::from(value)));
         Ok(self)
@@ -129,53 +133,123 @@ impl MiddlewareConfig {
             cors_origin: Some(String::from("*")),
             max_body_bytes: 65_536,
             rate_limit_capacity: 1_000,
-            rate_limit_refill: 0,
+            rate_limit_refill: 100,
             log_requests: false,
         }
     }
 }
 
-/// Token-bucket state governed directly by AnTT-proved `rate_limit_step`.
+/// Time-based token-bucket rate limiter governed directly by AnTT-proved `rate_limit_step`.
+/// `refill_per_sec` tokens are replenished per elapsed monotonic second (preserving fractional ms);
+/// `refill_per_sec == 0` acts as an explicit finite quota with no time-based refill.
 #[derive(Clone, Copy, Drop)]
 pub struct RateLimiter {
     tokens: u32,
     capacity: u32,
-    refill: u32,
+    refill_per_sec: u32,
+    last_instant: Option<Instant>,
+    last_ms: u64,
+    has_ms: bool,
+    remainder_ms: u64,
 }
 
 impl RateLimiter {
-    pub fn new(capacity: u32, refill: u32) -> RateLimiter {
+    pub fn new(capacity: u32, refill_per_sec: u32) -> RateLimiter {
         let cap = if capacity > 1_000_000 { 1_000_000 } else { capacity };
-        let rf = if refill > cap { cap } else { refill };
-        RateLimiter { tokens: cap, capacity: cap, refill: rf }
+        let rf = if refill_per_sec > cap { cap } else { refill_per_sec };
+        RateLimiter {
+            tokens: cap,
+            capacity: cap,
+            refill_per_sec: rf,
+            last_instant: None,
+            last_ms: 0,
+            has_ms: false,
+            remainder_ms: 0,
+        }
     }
 
-    pub fn allow(&mut self, cost: u32) -> bool {
+    #[partial]
+    fn refill_and_consume(&mut self, cost: u32, elapsed_ms: u64) -> bool {
         let cap = if self.capacity > 1_000_000 { 1_000_000 } else { self.capacity };
         let tok = if self.tokens > cap { cap } else { self.tokens };
-        let rf = if self.refill > cap { cap } else { self.refill };
-        let st = rate_limit_step(tok, rf, cap, cost);
+        let rf_per_sec = if self.refill_per_sec > cap { cap } else { self.refill_per_sec };
+
+        let to_add: u32 = if rf_per_sec == 0 || elapsed_ms == 0 {
+            0
+        } else {
+            let acc = self.remainder_ms.saturating_add(elapsed_ms.saturating_mul(rf_per_sec as u64));
+            let whole = acc / 1_000;
+            self.remainder_ms = acc % 1_000;
+            if whole >= (cap as u64) {
+                self.remainder_ms = 0;
+                cap
+            } else {
+                whole as u32
+            }
+        };
+
+        let st = rate_limit_step(tok, to_add, cap, cost);
         self.tokens = st.next_tokens;
+        if self.tokens >= cap {
+            self.remainder_ms = 0;
+        }
         st.allowed == 1
+    }
+
+    /// Deterministic clock-injected rate-limit check using caller-supplied monotonic milliseconds.
+    #[partial]
+    pub fn allow_at(&mut self, cost: u32, now_ms: u64) -> bool {
+        let elapsed_ms = if self.has_ms { now_ms.saturating_sub(self.last_ms) } else { 0 };
+        self.last_ms = now_ms;
+        self.has_ms = true;
+        self.refill_and_consume(cost, elapsed_ms)
+    }
+
+    /// Real-clock rate-limit check backed by `std::time::Instant` (`CLOCK_MONOTONIC`).
+    #[partial] #[unconfined]
+    pub fn allow(&mut self, cost: u32) -> bool {
+        let elapsed_ms = match Instant::try_now() {
+            Ok(now) => {
+                let dt = match self.last_instant {
+                    Some(prev) => now.saturating_duration_since(prev).as_millis() as u64,
+                    None => 0,
+                };
+                self.last_instant = Some(now);
+                dt
+            }
+            Err(_) => 0,
+        };
+        self.refill_and_consume(cost, elapsed_ms)
     }
 
     pub fn remaining(&self) -> u32 { self.tokens }
 }
 
 pub type HandlerFn = fn(&Request) -> Response;
+pub type WsAuthFn = fn(&Request) -> bool;
 
 #[derive(Clone, Drop)]
 struct RouteEntry {
     method: String,
     pattern: String,
+    canonical_key: String,
     handler: HandlerFn,
 }
 
+#[derive(Clone, Drop)]
+struct WsRouteEntry {
+    pattern: String,
+    canonical_key: String,
+    authorize: WsAuthFn,
+}
+
 /// Deterministic `axum`-familiar router enforcing AnTT-proved duplicate rejection,
-/// static-before-`:param` precedence, body-size limits, and token-bucket rate limiting.
+/// static-before-`:param` precedence, body-size limits, explicit WebSocket opt-in,
+/// and monotonic-clock token-bucket rate limiting.
 #[derive(Clone, Drop)]
 pub struct Router {
     routes: Vec<RouteEntry>,
+    ws_routes: Vec<WsRouteEntry>,
     pub middleware: MiddlewareConfig,
     limiter: RateLimiter,
     requests_handled: u64,
@@ -185,7 +259,7 @@ impl Router {
     pub fn new() -> Router {
         let mw = MiddlewareConfig::default_config();
         let limiter = RateLimiter::new(mw.rate_limit_capacity, mw.rate_limit_refill);
-        Router { routes: Vec::new(), middleware: mw, limiter, requests_handled: 0 }
+        Router { routes: Vec::new(), ws_routes: Vec::new(), middleware: mw, limiter, requests_handled: 0 }
     }
 
     pub fn with_max_body_bytes(mut self, max_bytes: u64) -> Router {
@@ -193,10 +267,10 @@ impl Router {
         self
     }
 
-    pub fn with_rate_limit(mut self, capacity: u32, refill: u32) -> Router {
+    pub fn with_rate_limit(mut self, capacity: u32, refill_per_sec: u32) -> Router {
         self.middleware.rate_limit_capacity = capacity;
-        self.middleware.rate_limit_refill = refill;
-        self.limiter = RateLimiter::new(capacity, refill);
+        self.middleware.rate_limit_refill = refill_per_sec;
+        self.limiter = RateLimiter::new(capacity, refill_per_sec);
         self
     }
 
@@ -209,10 +283,13 @@ impl Router {
 
     #[partial]
     pub fn route(mut self, method: &str, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+        let key = canonical_route_key(pattern);
         let mut dup: u8 = 0;
         let mut i: usize = 0;
         while i < self.routes.len() {
-            if self.routes[i].method.as_str() == method && self.routes[i].pattern.as_str() == pattern {
+            if ascii_eq_ignore_case(self.routes[i].method.as_str(), method)
+                && self.routes[i].canonical_key == key
+            {
                 dup = 1;
                 break;
             }
@@ -226,9 +303,82 @@ impl Router {
         self.routes.push(RouteEntry {
             method: String::from(method),
             pattern: String::from(pattern),
+            canonical_key: key,
             handler,
         });
         Ok(self)
+    }
+
+    /// Explicitly register a WebSocket upgrade route with an authorization predicate.
+    /// Unregistered paths NEVER accept WebSocket upgrades.
+    #[partial]
+    pub fn ws_route(mut self, pattern: &str, authorize: WsAuthFn) -> Result<Router, RouteError> {
+        let key = canonical_route_key(pattern);
+        let mut dup: u8 = 0;
+        let mut i: usize = 0;
+        while i < self.ws_routes.len() {
+            if self.ws_routes[i].canonical_key == key {
+                dup = 1;
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        let cur = if (self.ws_routes.len() as u32) > MAX_ROUTES { MAX_ROUTES } else { self.ws_routes.len() as u32 };
+        let st = route_register_step(cur, dup, MAX_ROUTES);
+        if st.ok == 0 {
+            return Err(if dup == 1 { RouteError::DuplicateRoute } else { RouteError::RouteTableFull });
+        }
+        self.ws_routes.push(WsRouteEntry {
+            pattern: String::from(pattern),
+            canonical_key: key,
+            authorize,
+        });
+        Ok(self)
+    }
+
+    /// Check whether `req` matches an explicitly registered WebSocket route, passes rate limiting,
+    /// and is authorized by that route's predicate.
+    /// Returns `Ok(true)` to allow upgrade, `Ok(false)` if no WS route matches, or `Err(status)` to reject.
+    #[partial] #[unconfined]
+    pub fn check_ws_upgrade(&mut self, req: &mut Request) -> Result<bool, u16> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: u32 = 0;
+        let mut best_params: Vec<(String, String)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ws_routes.len() {
+            if let Some((score, params)) = match_route_pattern(self.ws_routes[i].pattern.as_str(), req.path.as_str()) {
+                let better = match best_idx {
+                    None => true,
+                    Some(bi) => {
+                        score > best_score
+                            || (score == best_score
+                                && compare_route_specificity(
+                                    self.ws_routes[i].pattern.as_str(),
+                                    self.ws_routes[bi].pattern.as_str(),
+                                ) > 0)
+                    }
+                };
+                if better {
+                    best_idx = Some(i);
+                    best_score = score;
+                    best_params = params;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        let Some(idx) = best_idx else { return Ok(false); };
+        if !ascii_eq_ignore_case(req.method.as_str(), "GET") {
+            return Err(405);
+        }
+        if !self.limiter.allow(1) {
+            return Err(STATUS_TOO_MANY_REQUESTS);
+        }
+        req.params = best_params;
+        let auth = self.ws_routes[idx].authorize;
+        if !auth(req) {
+            return Err(403);
+        }
+        Ok(true)
     }
 
     #[partial]
@@ -252,7 +402,7 @@ impl Router {
     }
 
     /// Dispatch a request through proved body-limit, rate-limit, CORS, and static-first routing.
-    #[partial]
+    #[partial] #[unconfined]
     pub fn dispatch(&mut self, mut req: Request) -> Response {
         self.requests_handled = self.requests_handled.saturating_add(1);
 
@@ -268,9 +418,20 @@ impl Router {
         let mut best_params: Vec<(String, String)> = Vec::new();
         let mut i: usize = 0;
         while i < self.routes.len() {
-            if self.routes[i].method == req.method {
+            if ascii_eq_ignore_case(self.routes[i].method.as_str(), req.method.as_str()) {
                 if let Some((score, params)) = match_route_pattern(self.routes[i].pattern.as_str(), req.path.as_str()) {
-                    if best_idx.is_none() || score > best_score {
+                    let better = match best_idx {
+                        None => true,
+                        Some(bi) => {
+                            score > best_score
+                                || (score == best_score
+                                    && compare_route_specificity(
+                                        self.routes[i].pattern.as_str(),
+                                        self.routes[bi].pattern.as_str(),
+                                    ) > 0)
+                        }
+                    };
+                    if better {
                         best_idx = Some(i);
                         best_score = score;
                         best_params = params;

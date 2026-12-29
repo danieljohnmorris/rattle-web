@@ -31,9 +31,10 @@ fn handle_echo(req: &Request) -> Response {
 
 #[partial]
 fn build_router(max_body: u64, rate_limit: u32) -> Router {
+    let refill = if rate_limit > 10 { rate_limit / 10 } else { 1 };
     let r = Router::new()
         .with_max_body_bytes(max_body)
-        .with_rate_limit(rate_limit, 0)
+        .with_rate_limit(rate_limit, refill)
         .with_cors("*");
     let Ok(r) = r.get("/health", handle_health) else { return Router::new(); };
     // Register `:id` BEFORE static `/users/me` to prove static-first precedence regardless of registration order!
@@ -71,15 +72,13 @@ fn main() -> u8 {
         };
         println!("READY port={} tls={} max_body={} rate_limit={}", cfg.port, cfg.tls, cfg.max_body_bytes, cfg.rate_limit);
 
-        let mut conns: u32 = 0;
-        while conns < 16 {
+        loop {
             let Ok((tcp, _)) = listener.accept().await else { break; };
             if let Some(ref acc) = acceptor {
                 let _ = serve_tls_conn(tcp, acc, &mut router, 32).await;
             } else {
                 let _ = serve_http1_conn(tcp, &mut router, 32).await;
             }
-            conns = conns.saturating_add(1);
         }
         0
     })

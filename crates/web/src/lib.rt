@@ -8,5 +8,7 @@ pub mod router;
 pub mod server;
 
 pub use rattle_web_core as core;
-pub use router::{HandlerFn, MiddlewareConfig, RateLimiter, Request, Response, RouteError, Router};
+pub use router::{
+    HandlerFn, MiddlewareConfig, RateLimiter, Request, Response, RouteError, Router, WsAuthFn,
+};
 pub use server::{ServerCliConfig, serve_h2_conn, serve_http1_conn, serve_tls_conn};
