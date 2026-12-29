@@ -358,3 +358,6 @@ td.num, th.num { text-align: right; font-family: var(--font-mono); }
   .bar-row { grid-template-columns: 1fr; gap: 6px; }
   .bar-val { text-align: left; }
 }
+
+a.stack-brand { text-decoration: none; color: inherit; transition: opacity 120ms ease; }
+a.stack-brand:hover { opacity: 0.8; }
