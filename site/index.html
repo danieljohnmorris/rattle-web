@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rattle-web v0.1.0 — AnTT-Verified Async HTTP/1.1 + HTTPS/2 + WebSocket Framework</title>
-  <meta property="og:title" content="rattle-web v0.1.0">
+  <title>rattle-web v0.2.0 — AnTT-Verified Async HTTP/1.1 + HTTPS/2 + WebSocket Framework</title>
+  <meta property="og:title" content="rattle-web v0.2.0">
   <meta property="og:description" content="Pure-Rattle, zero-C, AnTT-verified async web framework uniting rattle-async, rattle-tls, rattle-h2, and rattle-cli.">
   <meta property="og:image" content="https://danieljohnmorris.github.io/rattle-web/assets/social-preview.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,25 +13,9 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="stack-bar">
-    <div class="stack-bar-inner">
-      <a class="stack-brand" href="https://x.com/danielmorris" target="_blank" rel="noopener noreferrer">@danielmorris</a>
-      <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
-        <a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
-        <a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
-        <a href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
-        <a href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a>
-        <a href="https://danieljohnmorris.github.io/rattle-web/" class="active">rattle-web</a>
-        <a href="https://danieljohnmorris.github.io/rattle-sqlite/">rattle-sqlite</a>
-        <a href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
-        <a href="https://maraca.dev">maraca.dev</a>
-      </nav>
-    </div>
-  </div>
-  <header class="site-header">
+<header class="site-header">
     <div class="header-inner">
-      <a class="logo" href="index.html"><span>rattle-web</span><span class="logo-ver">v0.1.0</span></a>
+      <a class="logo" href="index.html"><span>rattle-web</span><span class="logo-ver">v0.2.0</span></a>
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="guide.html">Guide &amp; Interop</a>
@@ -112,9 +96,39 @@ $ curl -sk --http2 --tlsv1.3 -X POST --data "payload_over_16_bytes" https://127.
     </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container">
-      <span>rattle-web v0.1.0 · Apache-2.0 · Part of the Rattle Verified Stack</span>
+    <footer class="site-footer">
+    <div class="footer-grid">
+      <div>
+        <a class="footer-brand" href="index.html"><span>rattle-web</span></a>
+        <p class="footer-tagline">Async HTTP/1.1, HTTPS/2, and WebSocket web framework. Pure Rattle, zero C, AnTT-proved.</p>
+        <a class="footer-author" href="https://x.com/danielmorris" target="_blank" rel="noopener noreferrer">@danielmorris</a>
+      </div>
+      <div>
+        <div class="footer-heading">Rattle Libraries</div>
+        <div class="footer-lib-grid">
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-migrate/">rattle-migrate</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-jobs/">rattle-jobs</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-probe/">rattle-probe</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
+          <a class="footer-link active" href="https://danieljohnmorris.github.io/rattle-web/">rattle-web</a>
+        </div>
+      </div>
+      <div>
+        <div class="footer-heading">Ecosystem</div>
+        <div class="footer-col-list">
+          <a class="footer-link" href="https://maraca.dev">maraca.dev</a>
+          <a class="footer-link" href="https://rattle-lang.org">rattle-lang.org</a>
+          <a class="footer-link" href="https://github.com/danieljohnmorris/rattle-web">GitHub</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Apache-2.0 License &middot; Part of the Rattle Verified Stack</span>
       <a href="https://github.com/danieljohnmorris/rattle-web">github.com/danieljohnmorris/rattle-web</a>
     </div>
   </footer>
