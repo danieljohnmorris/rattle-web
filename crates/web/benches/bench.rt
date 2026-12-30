@@ -1,0 +1,21 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_web::is_valid_route_capacity;
+use std::time::Instant;
+
+#[partial]
+fn main() {
+    let n: u64 = 200_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let cap = ((i % 256) + 1) as u32;
+        assert!(is_valid_route_capacity(cap));
+        acc = acc.wrapping_add(cap as u64);
+        i += 1;
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH web_route_capacity_check {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}

@@ -61,9 +61,11 @@ pub fn header_contains_token(val: &str, token: &str) -> bool {
     let mut i: usize = 0;
     while i <= b.len() {
         if i == b.len() || b[i] == b',' {
-            let part = trim_ows(&b[start..i]);
-            if let Ok(s) = core::str::from_utf8(part) {
-                if ascii_eq_ignore_case(s, token) { return true; }
+            if start <= i && i <= b.len() {
+                let part = trim_ows(&b[start..i]);
+                if let Ok(s) = core::str::from_utf8(part) {
+                    if ascii_eq_ignore_case(s, token) { return true; }
+                }
             }
             start = i.saturating_add(1);
         }
@@ -123,13 +125,18 @@ fn ascii_lower(s: &str) -> String {
 fn trim_ows(b: &[u8]) -> &[u8] {
     let mut start: usize = 0;
     let mut end: usize = b.len();
-    while start < end && (b[start] == b' ' || b[start] == b'\t') {
+    while start < end && start < b.len() && (b[start] == b' ' || b[start] == b'\t') {
         start = start.saturating_add(1);
     }
-    while end > start && (b[end.saturating_sub(1)] == b' ' || b[end.saturating_sub(1)] == b'\t') {
-        end = end.saturating_sub(1);
+    while end > start && end <= b.len() {
+        let last = end - 1;
+        if b[last] == b' ' || b[last] == b'\t' {
+            end = last;
+        } else {
+            break;
+        }
     }
-    &b[start..end]
+    if start <= end && end <= b.len() { &b[start..end] } else { &[] }
 }
 
 #[partial]
@@ -171,18 +178,22 @@ pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHtt
         if buf.len() > 65_536 { return Err(ParseHttpError::Malformed); }
         return Err(ParseHttpError::Incomplete);
     };
+    if hdr_end > buf.len() { return Err(ParseHttpError::Malformed); }
     let head = &buf[..hdr_end];
     let body_start = hdr_end.saturating_add(4);
 
-    let first_eol = find_subslice(head, b"\r\n").unwrap_or(head.len());
+    let first_eol_raw = find_subslice(head, b"\r\n").unwrap_or(head.len());
+    let first_eol = if first_eol_raw <= head.len() { first_eol_raw } else { head.len() };
     let req_line = &head[..first_eol];
     if !header_safe_bytes(req_line) { return Err(ParseHttpError::Malformed); }
     let Some(sp1) = find_subslice(req_line, b" ") else { return Err(ParseHttpError::Malformed); };
-    let rest1 = &req_line[sp1.saturating_add(1)..];
+    if sp1 >= req_line.len() { return Err(ParseHttpError::Malformed); }
+    let rest1 = &req_line[sp1 + 1..];
     let Some(sp2) = find_subslice(rest1, b" ") else { return Err(ParseHttpError::Malformed); };
+    if sp2 >= rest1.len() { return Err(ParseHttpError::Malformed); }
     let method_b = &req_line[..sp1];
     let target_b = &rest1[..sp2];
-    let version_b = &rest1[sp2.saturating_add(1)..];
+    let version_b = &rest1[sp2 + 1..];
     if !header_name_safe_bytes(method_b) || target_b.is_empty() {
         return Err(ParseHttpError::Malformed);
     }
@@ -200,7 +211,8 @@ pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHtt
     let mut pos = if first_eol < head.len() { first_eol.saturating_add(2) } else { head.len() };
     while pos < head.len() {
         let rel = &head[pos..];
-        let eol = find_subslice(rel, b"\r\n").unwrap_or(rel.len());
+        let eol_raw = find_subslice(rel, b"\r\n").unwrap_or(rel.len());
+        let eol = if eol_raw <= rel.len() { eol_raw } else { rel.len() };
         let line = &rel[..eol];
         // Reject empty header lines and obs-fold (RFC 9112 §5.2).
         if line.is_empty() || line[0] == b' ' || line[0] == b'\t' {
@@ -209,12 +221,13 @@ pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHtt
         let Some(col) = find_subslice(line, b":") else {
             return Err(ParseHttpError::Malformed);
         };
+        if col >= line.len() { return Err(ParseHttpError::Malformed); }
         // Reject whitespace before `:` and any non-tchar byte in header field-name (RFC 9112 §5.1).
         let kb = &line[..col];
         if !header_name_safe_bytes(kb) {
             return Err(ParseHttpError::Malformed);
         }
-        let vb = trim_ows(&line[col.saturating_add(1)..]);
+        let vb = trim_ows(&line[col + 1..]);
         if !header_safe_bytes(vb) {
             return Err(ParseHttpError::Malformed);
         }
@@ -242,11 +255,12 @@ pub fn parse_http1_request(buf: &[u8], max_body_bytes: u64) -> Result<(ParsedHtt
     if body_limit_check(content_len, max_body_bytes) != 200 {
         return Err(ParseHttpError::PayloadTooLarge);
     }
+    if content_len > (buf.len() as u64) { return Err(ParseHttpError::Incomplete); }
     let cl_usize = content_len as usize;
     let Some(total) = body_start.checked_add(cl_usize) else {
         return Err(ParseHttpError::PayloadTooLarge);
     };
-    if buf.len() < total { return Err(ParseHttpError::Incomplete); }
+    if buf.len() < total || body_start > total { return Err(ParseHttpError::Incomplete); }
     let body = buf[body_start..total].to_vec();
     Ok((ParsedHttp1Request { method: String::from(method_s), path, query, headers, body }, total))
 }
@@ -257,7 +271,10 @@ fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
     let mut d: Vec<u8> = Vec::with_capacity(20);
     while v > 0 { d.push(b'0'.saturating_add((v % 10) as u8)); v /= 10; }
     let mut i = d.len();
-    while i > 0 { i = i.saturating_sub(1); out.push(d[i]); }
+    while i > 0 {
+        i -= 1;
+        if i < d.len() { out.push(d[i]); }
+    }
 }
 
 pub fn status_reason(code: u16) -> &'static str {
@@ -428,10 +445,14 @@ pub fn query_param(raw_query: &str, key: &str) -> Option<String> {
     let mut i: usize = 0;
     while i <= b.len() {
         if i == b.len() || b[i] == b'&' {
-            let part = &b[start..i];
-            if let Some(eq) = find_subslice(part, b"=") {
-                if let (Ok(k), Ok(v)) = (core::str::from_utf8(&part[..eq]), core::str::from_utf8(&part[eq.saturating_add(1)..])) {
-                    if k == key { return Some(String::from(v)); }
+            if start <= i && i <= b.len() {
+                let part = &b[start..i];
+                if let Some(eq) = find_subslice(part, b"=") {
+                    if eq < part.len() {
+                        if let (Ok(k), Ok(v)) = (core::str::from_utf8(&part[..eq]), core::str::from_utf8(&part[eq + 1..])) {
+                            if k == key { return Some(String::from(v)); }
+                        }
+                    }
                 }
             }
             start = i.saturating_add(1);

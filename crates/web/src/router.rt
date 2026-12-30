@@ -5,6 +5,8 @@
 //! AnTT-proved `rattle_web_core` CRLF header safety, duplicate-route rejection, precedence, body limits,
 //! and token-bucket rate limiting.
 
+use core::marker::Unconditional;
+use std::sync::Arc;
 use rattle_web_core::{
     STATUS_PAYLOAD_TOO_LARGE, STATUS_TOO_MANY_REQUESTS, ascii_eq_ignore_case, body_limit_check,
     canonical_route_key, compare_route_specificity, escape_json_str, header_name_safe_bytes,
@@ -211,7 +213,10 @@ impl RateLimiter {
         let elapsed_ms = match Instant::try_now() {
             Ok(now) => {
                 let dt = match self.last_instant {
-                    Some(prev) => now.saturating_duration_since(prev).as_millis() as u64,
+                    Some(prev) => {
+                        let ms = now.saturating_duration_since(prev).as_millis();
+                        if ms > (u64::MAX as u128) { u64::MAX } else { ms as u64 }
+                    }
                     None => 0,
                 };
                 self.last_instant = Some(now);
@@ -225,8 +230,8 @@ impl RateLimiter {
     pub fn remaining(&self) -> u32 { self.tokens }
 }
 
-pub type HandlerFn = fn(&Request) -> Response;
-pub type WsAuthFn = fn(&Request) -> bool;
+pub type HandlerFn = Arc<dyn Fn(&Request) -> Response + Unconditional + Send + Sync + Drop>;
+pub type WsAuthFn = Arc<dyn Fn(&Request) -> bool + Unconditional + Send + Sync + Drop>;
 
 #[derive(Clone, Drop)]
 struct RouteEntry {
@@ -282,7 +287,12 @@ impl Router {
     pub fn requests_handled(&self) -> u64 { self.requests_handled }
 
     #[partial]
-    pub fn route(mut self, method: &str, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+    pub fn route<F: Fn(&Request) -> Response + Unconditional + Send + Sync + Drop + 'static>(
+        mut self,
+        method: &str,
+        pattern: &str,
+        handler: F,
+    ) -> Result<Router, RouteError> {
         let key = canonical_route_key(pattern);
         let mut dup: u8 = 0;
         let mut i: usize = 0;
@@ -295,7 +305,7 @@ impl Router {
             }
             i = i.saturating_add(1);
         }
-        let cur = if (self.routes.len() as u32) > MAX_ROUTES { MAX_ROUTES } else { self.routes.len() as u32 };
+        let cur = if self.routes.len() > (MAX_ROUTES as usize) { MAX_ROUTES } else { self.routes.len() as u32 };
         let st = route_register_step(cur, dup, MAX_ROUTES);
         if st.ok == 0 {
             return Err(if dup == 1 { RouteError::DuplicateRoute } else { RouteError::RouteTableFull });
@@ -304,7 +314,7 @@ impl Router {
             method: String::from(method),
             pattern: String::from(pattern),
             canonical_key: key,
-            handler,
+            handler: Arc::new(handler),
         });
         Ok(self)
     }
@@ -312,7 +322,11 @@ impl Router {
     /// Explicitly register a WebSocket upgrade route with an authorization predicate.
     /// Unregistered paths NEVER accept WebSocket upgrades.
     #[partial]
-    pub fn ws_route(mut self, pattern: &str, authorize: WsAuthFn) -> Result<Router, RouteError> {
+    pub fn ws_route<F: Fn(&Request) -> bool + Unconditional + Send + Sync + Drop + 'static>(
+        mut self,
+        pattern: &str,
+        authorize: F,
+    ) -> Result<Router, RouteError> {
         let key = canonical_route_key(pattern);
         let mut dup: u8 = 0;
         let mut i: usize = 0;
@@ -323,7 +337,7 @@ impl Router {
             }
             i = i.saturating_add(1);
         }
-        let cur = if (self.ws_routes.len() as u32) > MAX_ROUTES { MAX_ROUTES } else { self.ws_routes.len() as u32 };
+        let cur = if self.ws_routes.len() > (MAX_ROUTES as usize) { MAX_ROUTES } else { self.ws_routes.len() as u32 };
         let st = route_register_step(cur, dup, MAX_ROUTES);
         if st.ok == 0 {
             return Err(if dup == 1 { RouteError::DuplicateRoute } else { RouteError::RouteTableFull });
@@ -331,7 +345,7 @@ impl Router {
         self.ws_routes.push(WsRouteEntry {
             pattern: String::from(pattern),
             canonical_key: key,
-            authorize,
+            authorize: Arc::new(authorize),
         });
         Ok(self)
     }
@@ -352,6 +366,7 @@ impl Router {
                     Some(bi) => {
                         score > best_score
                             || (score == best_score
+                                && bi < self.ws_routes.len()
                                 && compare_route_specificity(
                                     self.ws_routes[i].pattern.as_str(),
                                     self.ws_routes[bi].pattern.as_str(),
@@ -367,6 +382,7 @@ impl Router {
             i = i.saturating_add(1);
         }
         let Some(idx) = best_idx else { return Ok(false); };
+        if idx >= self.ws_routes.len() { return Ok(false); }
         if !ascii_eq_ignore_case(req.method.as_str(), "GET") {
             return Err(405);
         }
@@ -374,7 +390,7 @@ impl Router {
             return Err(STATUS_TOO_MANY_REQUESTS);
         }
         req.params = best_params;
-        let auth = self.ws_routes[idx].authorize;
+        let auth = self.ws_routes[idx].authorize.clone();
         if !auth(req) {
             return Err(403);
         }
@@ -382,22 +398,22 @@ impl Router {
     }
 
     #[partial]
-    pub fn get(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+    pub fn get<F: Fn(&Request) -> Response + Unconditional + Send + Sync + Drop + 'static>(self, pattern: &str, handler: F) -> Result<Router, RouteError> {
         self.route("GET", pattern, handler)
     }
 
     #[partial]
-    pub fn post(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+    pub fn post<F: Fn(&Request) -> Response + Unconditional + Send + Sync + Drop + 'static>(self, pattern: &str, handler: F) -> Result<Router, RouteError> {
         self.route("POST", pattern, handler)
     }
 
     #[partial]
-    pub fn put(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+    pub fn put<F: Fn(&Request) -> Response + Unconditional + Send + Sync + Drop + 'static>(self, pattern: &str, handler: F) -> Result<Router, RouteError> {
         self.route("PUT", pattern, handler)
     }
 
     #[partial]
-    pub fn delete(self, pattern: &str, handler: HandlerFn) -> Result<Router, RouteError> {
+    pub fn delete<F: Fn(&Request) -> Response + Unconditional + Send + Sync + Drop + 'static>(self, pattern: &str, handler: F) -> Result<Router, RouteError> {
         self.route("DELETE", pattern, handler)
     }
 
@@ -425,6 +441,7 @@ impl Router {
                         Some(bi) => {
                             score > best_score
                                 || (score == best_score
+                                    && bi < self.routes.len()
                                     && compare_route_specificity(
                                         self.routes[i].pattern.as_str(),
                                         self.routes[bi].pattern.as_str(),
@@ -442,9 +459,13 @@ impl Router {
         }
 
         let resp = if let Some(idx) = best_idx {
-            req.params = best_params;
-            let h = self.routes[idx].handler;
-            h(&req)
+            if idx < self.routes.len() {
+                req.params = best_params;
+                let h = self.routes[idx].handler.clone();
+                h(&req)
+            } else {
+                Response::status_text(404, "Not Found")
+            }
         } else {
             Response::status_text(404, "Not Found")
         };
@@ -458,7 +479,7 @@ impl Router {
                 resp.headers.push((String::from("access-control-allow-origin"), origin.clone()));
             }
         }
-        resp.headers.push((String::from("x-powered-by"), String::from("rattle-web/0.1.0")));
+        resp.headers.push((String::from("x-powered-by"), String::from("rattle-web/0.2.0")));
         resp
     }
 }

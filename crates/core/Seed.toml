@@ -1,6 +1,6 @@
 [seed]
 name = "rattle_web_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 kind = "lib"
 description = "Zero-OS-dep, AnTT-verified web safety core: CRLF-injection impossibility, route precedence, body limits, rate limiting, and HTTP/1.1 codec."

@@ -1,0 +1,27 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_web_core::{body_limit_check, header_byte_safe, rate_limit_step, route_register_step, valid_status_code};
+use std::time::Instant;
+
+#[partial]
+fn main() {
+    let n: u64 = 200_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let h = header_byte_safe((32 + (i % 90)) as u8);
+        let s = valid_status_code((100 + (i % 500)) as u16);
+        let r = route_register_step((i % 255) as u32, 0, 256);
+        let b = body_limit_check(i % 2048, 4096);
+        let rl = rate_limit_step(5, 2, 10, 1);
+        assert_eq!(h, 1);
+        assert_eq!(s, 1);
+        assert_eq!(b, 200);
+        acc = acc.wrapping_add(r.next_count as u64 ^ rl.next_tokens as u64);
+        i += 1;
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH web_core_laws_check {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}

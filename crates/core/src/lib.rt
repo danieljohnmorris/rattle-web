@@ -17,3 +17,47 @@ pub use crate::laws::{
     body_limit_check, header_byte_safe, rate_limit_step, route_precedence, route_register_step,
     valid_status_code,
 };
+
+#[test]
+fn test_web_core_header_and_status_laws() {
+    assert_eq!(header_byte_safe(b'\r'), 0);
+    assert_eq!(header_byte_safe(b'\n'), 0);
+    assert_eq!(header_byte_safe(0), 0);
+    assert_eq!(header_byte_safe(b'A'), 1);
+    assert_eq!(valid_status_code(200), 1);
+    assert_eq!(valid_status_code(99), 0);
+    assert_eq!(valid_status_code(600), 0);
+}
+
+#[test]
+fn test_web_core_route_and_body_laws() {
+    assert_eq!(route_precedence(1), 2);
+    assert_eq!(route_precedence(0), 1);
+    assert_eq!(route_register_step(0, 0, 10), RouteRegStep { next_count: 1, ok: 1 });
+    assert_eq!(route_register_step(1, 1, 10), RouteRegStep { next_count: 1, ok: 0 });
+    assert_eq!(body_limit_check(100, 100), STATUS_OK);
+    assert_eq!(body_limit_check(101, 100), STATUS_PAYLOAD_TOO_LARGE);
+}
+
+#[test]
+fn test_web_core_rate_limit_law() {
+    assert_eq!(rate_limit_step(5, 10, 10, 3), RateLimitStep { next_tokens: 7, allowed: 1, status: 200 });
+    assert_eq!(rate_limit_step(1, 1, 10, 5), RateLimitStep { next_tokens: 2, allowed: 0, status: 429 });
+}
+
+#[test]
+fn test_web_core_route_matching_and_query() {
+    let (_score, m) = match_route_pattern("/users/:id/posts", "/users/42/posts").unwrap();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].1, "42");
+    assert_eq!(query_param("a=1&lang=rattle", "lang"), Some(String::from("rattle")));
+}
+
+#[test]
+fn test_web_core_parse_http1_request() {
+    let raw = b"GET /health?v=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let (req, _consumed) = parse_http1_request(raw, 4096).unwrap();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/health");
+    assert_eq!(req.query, "v=1");
+}

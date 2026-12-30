@@ -9,30 +9,26 @@ pub const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
 pub const STATUS_TOO_MANY_REQUESTS: u16 = 429;
 
 /// Proved CRLF / NUL header injection impossibility: strictly rejects `\r` (13), `\n` (10), and `\0` (0).
+#[total]
 pub fn header_byte_safe(b: u8) -> u8
-    ensures is_bool { result ≤ 1 }
-    ensures rejects_nul { (b ≡ 0) → (result ≡ 0) }
-    ensures rejects_lf { (b ≡ 10) → (result ≡ 0) }
-    ensures rejects_cr { (b ≡ 13) → (result ≡ 0) }
-    ensures accepts_other { (¬ (b ≡ 0)) → (¬ (b ≡ 10)) → (¬ (b ≡ 13)) → (result ≡ 1) }
+    ensures exact { result ≡ cond (eqb b 0 || eqb b 10 || eqb b 13) 0 1 }
 {
     if b == 0 || b == 10 || b == 13 { 0 } else { 1 }
 }
 
 /// Proved HTTP status code range (`100 <= code <= 599`).
+#[total]
 pub fn valid_status_code(code: u16) -> u8
-    ensures is_bool { result ≤ 1 }
-    ensures exact_range { (result ≡ 1) ↔ ((code ≥ 100) × (code ≤ 599)) }
+    ensures exact { result ≡ cond (ltb 99 code && ltb code 600) 1 0 }
 {
     if code >= 100 && code <= 599 { 1 } else { 0 }
 }
 
 /// Proved deterministic route precedence: static segments (`1 -> 2`) strictly outrank `:param` wildcards (`0 -> 1`).
+#[total]
 pub fn route_precedence(is_static: u8) -> u8
     requires is_bool { is_static ≤ 1 }
-    ensures static_score { (is_static ≡ 1) → (result ≡ 2) }
-    ensures param_score { (is_static ≡ 0) → (result ≡ 1) }
-    ensures static_outranks_param { result ≥ 1 }
+    ensures exact { result ≡ cond (eqb is_static 1) 2 1 }
 {
     if is_static == 1 { 2 } else { 1 }
 }
@@ -45,13 +41,14 @@ pub struct RouteRegStep {
 
 /// Proved route registration law: duplicate `(method, pattern)` routes are strictly rejected,
 /// and total registered routes never exceed `max_routes`.
+#[total]
 pub fn route_register_step(existing_count: u32, is_duplicate: u8, max_routes: u32) -> RouteRegStep
     requires valid { (existing_count ≤ max_routes) × (is_duplicate ≤ 1) }
-    ensures is_bool { result.ok ≤ 1 }
-    ensures bounded { result.next_count ≤ max_routes }
-    ensures rejects_duplicate { (is_duplicate ≡ 1) → (result.ok ≡ 0) × (result.next_count ≡ existing_count) }
-    ensures rejects_full { (existing_count ≡ max_routes) → (result.ok ≡ 0) × (result.next_count ≡ existing_count) }
-    ensures accepts_unique { (is_duplicate ≡ 0) × (existing_count < max_routes) → (result.ok ≡ 1) × (result.next_count ≡ existing_count + 1) }
+    ensures exact {
+        result ≡ cond (eqb is_duplicate 0 && ltb existing_count max_routes)
+            (record { next_count = existing_count + 1; ok = 1 })
+            (record { next_count = existing_count; ok = 0 })
+    }
 {
     if is_duplicate == 1 || existing_count >= max_routes {
         RouteRegStep { next_count: existing_count, ok: 0 }
@@ -61,9 +58,9 @@ pub fn route_register_step(existing_count: u32, is_duplicate: u8, max_routes: u3
 }
 
 /// Proved bounded request-body limit law: payloads `> max_body_bytes` strictly yield `413 Payload Too Large`.
+#[total]
 pub fn body_limit_check(body_len: u64, max_body_bytes: u64) -> u16
-    ensures within_limit { (body_len ≤ max_body_bytes) → (result ≡ 200) }
-    ensures exceeds_limit { (body_len > max_body_bytes) → (result ≡ 413) }
+    ensures exact { result ≡ cond (ltb max_body_bytes body_len) 413 200 }
 {
     if body_len <= max_body_bytes { STATUS_OK } else { STATUS_PAYLOAD_TOO_LARGE }
 }
@@ -77,12 +74,15 @@ pub struct RateLimitStep {
 
 /// Proved token-bucket rate-limit law: refilled tokens never exceed `capacity`,
 /// zero underflow on consumption, and denied requests strictly yield `429 Too Many Requests`.
+#[total]
 pub fn rate_limit_step(tokens: u32, refill: u32, capacity: u32, cost: u32) -> RateLimitStep
     requires valid { (tokens ≤ capacity) × (refill ≤ capacity) × (capacity ≤ 1000000) }
-    ensures is_bool { result.allowed ≤ 1 }
-    ensures capped { result.next_tokens ≤ capacity }
-    ensures status_when_allowed { (result.allowed ≡ 1) → (result.status ≡ 200) }
-    ensures status_when_denied { (result.allowed ≡ 0) → (result.status ≡ 429) }
+    ensures exact {
+        result ≡ let avail = cond (ltb capacity (tokens + refill)) capacity (tokens + refill) in
+            cond (ltb avail cost)
+                (record { next_tokens = avail; allowed = 0; status = 429 })
+                (record { next_tokens = avail - cost; allowed = 1; status = 200 })
+    }
 {
     let sum = tokens + refill;
     let avail = if sum > capacity { capacity } else { sum };
